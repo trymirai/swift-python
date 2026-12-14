@@ -8,8 +8,11 @@ from types import ModuleType
 from .classes import NativeClasses
 from .functions import (
     FunctionFactory,
+    annotation_expression,
     execute_source,
+    identifier,
     import_source,
+    is_reserved_member,
     module_parts,
     require_free_name,
 )
@@ -19,29 +22,71 @@ def install(modules, invoke) -> None:
     functions = FunctionFactory(invoke)
     classes = NativeClasses(invoke, functions)
 
-    # Track explicit declarations separately from parents created on demand.
     installed = {}
+    # A parent created on demand can still be declared explicitly.
     declared = set()
+    pending_classes = []
 
-    pending = []
-
-    for name, doc, _, records, class_records in modules:
+    for name, doc, _, records, class_records, _ in modules:
         if name in declared:
             raise ValueError(f"Swift module {name!r} was declared twice")
 
         module = _declare(name, doc, installed)
         declared.add(name)
 
-        for record in records:
-            value = functions.create(record, module)
-            require_free_name(module, value.__name__)
-            setattr(module, value.__name__, value)
+        _install_functions(module, records, functions)
+        pending_classes.extend(classes.prepare(record, module) for record in class_records)
 
-        pending.extend(classes.prepare(record, module) for record in class_records)
+    # A global can wrap a class from a different module, and source can read that global.
+    classes.install(pending_classes)
 
-    # Bases can come from other Swift modules. Resolve them before any module source runs.
-    classes.install(pending)
+    for name, _, _, _, _, values in modules:
+        if values is not None:
+            _install_globals(installed[name], values, invoke)
+
     _execute_sources(modules, installed, functions.imports)
+
+
+def _install_functions(module: ModuleType, records, functions: FunctionFactory) -> None:
+    for record in records:
+        value = functions.create(record, module)
+        require_free_name(module, value.__name__)
+        setattr(module, value.__name__, value)
+
+
+def global_fields(record):
+    if record is None:
+        return ()
+    _, fields = record
+    for name, _, _ in fields:
+        if is_reserved_member(identifier(name)):
+            raise ValueError(f"Reserved module global {name!r}")
+    return fields
+
+
+def _install_globals(module: ModuleType, record, invoke) -> None:
+    fields = global_fields(record)
+    for name, _, _ in fields:
+        require_free_name(module, name)
+
+    values = invoke("call", record[0], ())
+    for (name, _, _), value in zip(fields, values, strict=True):
+        setattr(module, name, value)
+
+    _annotate_globals(module, fields)
+
+
+def _annotate_globals(module: ModuleType, fields) -> None:
+    # Reserve every field name before choosing aliases for annotation imports.
+    imports = {}
+    for name, _, (text, bindings) in fields:
+        module.__annotations__[name] = annotation_expression(
+            text, bindings, imports, module.__dict__, local_module=module.__name__
+        )
+    if imports:
+        execute_source(
+            import_source(imports), f"<swift:{module.__name__}:imports>", module.__dict__
+        )
 
 
 def _link_submodule(parent: ModuleType, name: str, child: ModuleType) -> None:
@@ -91,7 +136,7 @@ def _declare(name: str, doc: str | None, installed: dict[str, ModuleType]) -> Mo
 def _execute_sources(
     modules, installed: dict[str, ModuleType], imports: dict[str, set[str]]
 ) -> None:
-    for name, _, source, _, _ in modules:
+    for name, _, source, _, _, _ in modules:
         dependencies = imports.pop(name, ())
         if source is None:
             continue
@@ -100,17 +145,21 @@ def _execute_sources(
         filename = f"<swift:{name}:source>"
         module.__file__ = filename
 
-        header = import_source(
-            {
-                dependency: None
-                for dependency in dependencies
-                if dependency != name and dependency.partition(".")[0] not in module.__dict__
-            }
-        )
+        header = _source_imports(name, module, dependencies)
         if header:
             source = _insert_imports(source, header, filename)
 
         execute_source(source, filename, module.__dict__)
+
+
+def _source_imports(name: str, module: ModuleType, dependencies) -> str:
+    return import_source(
+        {
+            dependency: None
+            for dependency in dependencies
+            if dependency != name and dependency.partition(".")[0] not in module.__dict__
+        }
+    )
 
 
 def _prologue_length(tree: ast.Module) -> int:

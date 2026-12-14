@@ -19,10 +19,14 @@ extension Module {
             let bindings = try Self.bindings(for: modules)
             var functions = [Function]()
 
-            func addFunction(_ function: Function) throws -> Metadata.Function {
+            func register(_ function: Function) -> Function.ID {
                 let id = Function.ID(rawValue: functions.count)
                 functions.append(function)
-                return try Metadata.Function(function, id: id, bindings: bindings)
+                return id
+            }
+
+            func addFunction(_ function: Function) throws -> Metadata.Function {
+                try Metadata.Function(function, id: register(function), bindings: bindings)
             }
 
             func addProperty(_ property: Module.Class.Property) throws -> Metadata.Property {
@@ -42,13 +46,26 @@ extension Module {
                 )
             }
 
+            func addGlobals(_ globals: Module.Globals) throws -> Metadata.Globals {
+                let fields = try globals.fields.map { field in
+                    try Metadata.Field(
+                        name: field.name,
+                        documentation: field.documentation,
+                        annotation: field.annotation.resolved(in: bindings),
+                    )
+                }
+                return Metadata.Globals(id: register(globals.makeInitializer()), fields: fields)
+            }
+
             metadata = try modules.map { module in
                 try Metadata(
                     module: module,
                     functions: module.functions.map(addFunction),
                     classes: module.classes.map(addClass),
+                    globals: module.globals.map(addGlobals),
                 )
             }
+
             self.functions = functions
             self.classBindings = bindings
         }
@@ -77,6 +94,7 @@ extension Module {
 
         let functions: [Function]
         let classes: [Class]
+        let globals: Globals?
     }
 }
 
@@ -90,6 +108,45 @@ extension Module.Metadata: Encodable {
 
         try encoder.encode(functions, at: 3)
         try encoder.encode(classes, at: 4)
+        try encoder.encode(globals, at: 5)
+    }
+}
+
+// MARK: - Module.Metadata.Globals
+
+extension Module.Metadata {
+    struct Globals {
+        let id: Module.Function.ID
+        let fields: [Field]
+    }
+}
+
+// MARK: - Module.Metadata.Globals + Encodable
+
+extension Module.Metadata.Globals: Encodable {
+    func encode(to encoder: inout Encoder) throws {
+        try encoder.encode(id.rawValue, at: 0)
+        try encoder.encode(fields, at: 1)
+    }
+}
+
+// MARK: - Module.Metadata.Field
+
+extension Module.Metadata {
+    struct Field {
+        let name: String
+        let documentation: String?
+        let annotation: _ExportFunction.Annotation
+    }
+}
+
+// MARK: - Module.Metadata.Field + Encodable
+
+extension Module.Metadata.Field: Encodable {
+    func encode(to encoder: inout Encoder) throws {
+        try encoder.encode(name, at: 0)
+        try encoder.encode(documentation, at: 1)
+        try encoder.encode(annotation, at: 2)
     }
 }
 
@@ -165,6 +222,7 @@ extension Module.Metadata.Function: Encodable {
         try encoder.encode(parameters, at: 4)
         try encoder.encode(value.usesSwiftBinding, at: 5)
         try encoder.encode(id.rawValue, at: 6)
+        try encoder.encode(value.hasReceiver, at: 7)
     }
 }
 
@@ -190,10 +248,13 @@ extension Module.Metadata {
 
 extension Module.Metadata.Parameter: Encodable {
     func encode(to encoder: inout Encoder) throws {
+        let keywordOnly = !value.isUnlabeled
+
         try encoder.encode(value.name, at: 0)
         try encoder.encode(annotation, at: 1)
         try encoder.encode(!value.defaultValue.isRequired, at: 2)
         try encoder.encode(value.defaultValue.literal, at: 3)
+        try encoder.encode(keywordOnly, at: 4)
     }
 }
 

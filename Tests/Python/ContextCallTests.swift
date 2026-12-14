@@ -26,6 +26,16 @@ private enum ContextCallHost {
     }
 
     @PythonFunction
+    static func decode(
+        _ context: Python::Context,
+        _ function: Python::Reference,
+    ) async throws -> [Int] {
+        await Task.yield()
+        let rows: [String: [ScopedResult]] = try await context.call(function)
+        return rows["items", default: []].map(\.value)
+    }
+
+    @PythonFunction
     static func invoke(
         _ context: Python::Context,
         _ function: Python::Reference,
@@ -288,6 +298,57 @@ func escapedPythonExceptionsKeepTracebacks(invokeDirectly: Bool) async throws {
     #expect(traceback.contains("broken"))
 }
 
+// MARK: - ScopedResult
+
+private struct ScopedResult: Python::Decodable, Sendable {
+    let value: Int
+
+    init(from decoder: borrowing Python::Decoder, in context: borrowing Python::Context) throws {
+        guard let offset = context.scope as? Int else {
+            throw Python::Failure(.runtimeError, message: "Missing decoding scope")
+        }
+
+        let builtins = try context.import(module: "builtins")
+        let magnitude = try builtins(methodNamed: "abs")(decoder.object())
+        value = try magnitude.decode(as: Int.self) + offset
+    }
+}
+
+@Test
+func nestedDecodingUsesTheActiveCall() async throws {
+    let session = try await Python::Runtime().session(modules: [ContextCallHost.self])
+    defer { await session.close() }
+
+    _ = try await session.evaluate("""
+    import asyncio, call_host
+
+    async def result():
+        await asyncio.sleep(0)
+        return {"items": [-1, -2]}
+
+    assert await call_host.decode(result) == [41, 42]
+    """, scope: 40)
+
+    // Decode the same Python result outside the callback with a different host scope.
+    let rows = try await callPythonFunction(
+        "result",
+        in: session,
+        as: [String: [ScopedResult]].self,
+        scope: 10,
+    )
+    #expect(rows["items"]?.map(\.value) == [11, 12])
+}
+
+// MARK: - ContextCallOwnedResult
+
+private struct ContextCallOwnedResult: ~Copyable, Python::Decodable, Sendable {
+    let value: Int
+
+    init(from decoder: borrowing Python::Decoder, in _: borrowing Python::Context) throws {
+        value = try decoder.object().decode(as: Int.self)
+    }
+}
+
 @Test
 func sessionCallsDecodeOwnedResults() async throws {
     let session = try await Python::Runtime().session(.source(contextCallSource))
@@ -305,6 +366,8 @@ func sessionCallsDecodeOwnedResults() async throws {
     )
     #expect(result.value == 42)
 }
+
+// MARK: - Cancellation and cleanup
 
 @Test(.timeLimit(.minutes(1)))
 func asyncContextCallsCancelBeforeSubmissionAndRejectForeignReferences() async throws {
@@ -333,8 +396,7 @@ func asyncContextCallsCancelBeforeSubmissionAndRejectForeignReferences() async t
 #if os(macOS) || os(Linux) || targetEnvironment(macCatalyst)
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 func asyncContextCallsJoinSubprocessCleanup(_ fail: Bool) async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(.source("""
+    let session = try await Python::Runtime().session(.source("""
     import subprocess
 
     def run(fail):
@@ -384,10 +446,12 @@ private final class CancellationHost: Sendable {
             entered.continuation.yield(())
             return .none
         })
+
         let wait = Python::Module.Function("wait") { [self] _ in
             try await waitForCancellation()
             return .none
         }
+
         return Python::Module("wait_host", functions: [signal, wait])
     }
 
@@ -402,15 +466,7 @@ private final class CancellationHost: Sendable {
     }
 }
 
-// MARK: - ContextCallOwnedResult
-
-private struct ContextCallOwnedResult: ~Copyable, Python::Decodable, Sendable {
-    let value: Int
-
-    init(from decoder: borrowing Python::Decoder) throws {
-        value = try decoder.object().decode(as: Int.self)
-    }
-}
+// MARK: - Calling Python by name
 
 func callPythonFunction<Result: Python::Decodable & Sendable & ~Copyable>(
     _ name: String,
@@ -421,6 +477,7 @@ func callPythonFunction<Result: Python::Decodable & Sendable & ~Copyable>(
     scope: any Sendable? = nil,
 ) async throws -> Result {
     let function = try await session.get(name, as: Python::Reference.self)
+
     return try await session.call(
         function,
         arguments: arguments,

@@ -8,7 +8,12 @@ internal import libcpython
 
 extension Module {
     struct Catalog {
-        private var exports: [Entry] = []
+        // Providers can declare members before the class they extend.
+        private var definitions: [Module.Class] = []
+        private var members: [Member] = []
+
+        private var functions: [ObjectIdentifier: [Module.Function]] = [:]
+        private var globals: [ObjectIdentifier: [Module.Global]] = [:]
 
         static func resolve(_ moduleTypes: [any ModuleHost.Type]) throws -> [Module] {
             guard !moduleTypes.isEmpty else {
@@ -21,17 +26,13 @@ extension Module {
                 ObjectIdentifier(definition.module)
             }
 
-            let selectedModules = Self.modulesIncludingSuperclasses(
+            let selected = Self.modulesIncludingSuperclasses(
                 moduleTypes,
                 classes: classes,
                 classesByModule: classesByModule,
             )
 
-            return try assembleModules(
-                selectedModules.values,
-                functionsByModule: catalog.functionsByModule(in: selectedModules),
-                classesByModule: classesByModule,
-            )
+            return try catalog.assembleModules(selected.values, classesByModule: classesByModule)
         }
 
         static func duplicateClass() -> Failure {
@@ -78,7 +79,7 @@ extension Module {
 private extension Module.Catalog {
     private func makeClassDefinitions() throws -> [ObjectIdentifier: Module.Class] {
         var classes = [ObjectIdentifier: Module.Class]()
-        for case let .classDefinition(definition) in exports {
+        for definition in definitions {
             let key = ObjectIdentifier(definition.type)
             guard classes.updateValue(definition, forKey: key) == nil else {
                 throw Self.duplicateClass()
@@ -143,17 +144,15 @@ private extension Module.Catalog {
     }
 
     private func attachMembers(to classes: inout [ObjectIdentifier: Module.Class]) throws {
-        for export in exports {
-            switch export {
+        for member in members {
+            switch member {
             case let .method(owner, function):
-                try Self.validateContext(in: function, at: 1)
+                try Self.validateContext(in: function, at: function.hasReceiver ? 1 : 0)
                 classes[owner]?.methods.append(function)
             case let .initializer(owner, function):
                 try Self.attachInitializer(function, owner: owner, to: &classes)
             case let .property(owner, property):
                 classes[owner]?.properties.append(property)
-            default:
-                break
             }
         }
     }
@@ -176,9 +175,8 @@ private extension Module.Catalog {
 // MARK: Module.Catalog + Module assembly
 
 private extension Module.Catalog {
-    private static func assembleModules(
+    private func assembleModules(
         _ selected: some Sequence<any ModuleHost.Type>,
-        functionsByModule: [ObjectIdentifier: [Module.Function]],
         classesByModule: [ObjectIdentifier: [Module.Class]],
     ) throws -> [Module] {
         var result = [Module]()
@@ -192,59 +190,41 @@ private extension Module.Catalog {
                 throw Self.failure("Python module '\(name)' was declared twice.")
             }
 
-            let key = ObjectIdentifier(type)
-            let module = try makeModule(
-                type,
-                name: name,
-                functions: functionsByModule[key, default: []],
-                classes: classesByModule[key, default: []],
-            )
-            result.append(module)
+            let classes = classesByModule[ObjectIdentifier(type), default: []]
+            result.append(try makeModule(type, name: name, classes: classes))
         }
         return result
-    }
-
-    private func functionsByModule(
-        in modules: [ObjectIdentifier: any ModuleHost.Type],
-    ) -> [ObjectIdentifier: [Module.Function]] {
-        var functions = [ObjectIdentifier: [Module.Function]]()
-        for case let .function(owner, function) in exports {
-            let key = ObjectIdentifier(owner)
-            if modules[key] != nil {
-                functions[key, default: []].append(function)
-            }
-        }
-        return functions
     }
 
     private static func validateContext(
         in function: Module.Function,
         at contextIndex: Int,
     ) throws {
-        for (index, parameter) in function.parameters.enumerated() {
-            if
-                case let .context(isUnlabeled) = parameter.kind,
-                index != contextIndex || !isUnlabeled
-            {
+        for (index, parameter) in function.parameters.enumerated() where parameter.isInjected {
+            guard index == contextIndex, parameter.isUnlabeled else {
                 throw failure("A PythonFunction Context must be the first unlabeled parameter.")
             }
         }
     }
 
-    private static func makeModule(
+    private func makeModule(
         _ type: any ModuleHost.Type,
         name: String,
-        functions: [Module.Function],
         classes: [Module.Class],
     ) throws -> Module {
-        let functions = functions.sorted { left, right in left.name < right.name }
+        let key = ObjectIdentifier(type)
         var names = Set<String>()
 
-        for function in functions {
-            try validateContext(in: function, at: 0)
-            guard names.insert(function.name).inserted else {
-                throw failure("Python export '\(name).\(function.name)' was declared twice.")
+        func reserve(_ member: String) throws {
+            guard names.insert(member).inserted else {
+                throw Self.failure("Python export '\(name).\(member)' was declared twice.")
             }
+        }
+
+        let functions = functions[key, default: []].sorted { $0.name < $1.name }
+        for function in functions {
+            try Self.validateContext(in: function, at: 0)
+            try reserve(function.name)
         }
 
         var module = Module(
@@ -254,8 +234,15 @@ private extension Module.Catalog {
             functions: functions,
         )
 
-        // Classes and functions share the same Python namespace.
-        module.classes = classes.sorted { left, right in left.key < right.key }
+        if let globals = globals[key] {
+            let fields = globals.sorted { $0.name < $1.name }
+            for field in fields {
+                try reserve(field.name)
+            }
+            module.globals = .init(host: type, fields: fields)
+        }
+
+        module.classes = classes.sorted { $0.key < $1.key }
         for index in module.classes.indices {
             let className = module.classes[index].name
             guard names.insert(className).inserted else {
@@ -268,20 +255,13 @@ private extension Module.Catalog {
     }
 }
 
-// MARK: - Module.Catalog.Entry
+// MARK: - Module.Catalog.Member
 
 private extension Module.Catalog {
-    enum Entry {
-        case classDefinition(Module.Class)
-
+    enum Member {
         case method(ObjectIdentifier, Module.Function)
         case initializer(ObjectIdentifier, Module.Function)
         case property(ObjectIdentifier, Module.Class.Property)
-
-        case function(
-            module: any ModuleHost.Type,
-            function: _ExportFunction,
-        )
     }
 }
 
@@ -289,12 +269,72 @@ private extension Module.Catalog {
 
 extension Module.Catalog: _ExportSink {
     mutating func addFunction(
-        module: any ModuleHost.Type,
+        on module: any ModuleHost.Type,
         function: _ExportFunction,
     ) {
-        exports.append(.function(module: module, function: function))
+        functions[ObjectIdentifier(module), default: []].append(function)
     }
 
+    mutating func addValue<Host: ModuleHost, Value: Encodable & SendableMetatype & ~Copyable>(
+        _ type: Host.Type,
+        name: String,
+        documentation: String?,
+        annotation: _ExportFunction.Annotation?,
+        getter: @escaping @Sendable (borrowing Host) throws -> Value,
+    ) {
+        addGlobal(
+            to: type,
+            name: name,
+            documentation: documentation,
+            annotation: annotation,
+            needsInstance: true,
+        ) { instance in
+            guard let host = instance as? Host else {
+                throw Self.failure("Missing module instance for '\(name)'.")
+            }
+            return try getter(host)
+        }
+    }
+
+    mutating func addValue<Value: Encodable & SendableMetatype & ~Copyable>(
+        _ type: any ModuleHost.Type,
+        name: String,
+        documentation: String?,
+        annotation: _ExportFunction.Annotation?,
+        getter: @escaping @Sendable () throws -> Value,
+    ) {
+        addGlobal(
+            to: type,
+            name: name,
+            documentation: documentation,
+            annotation: annotation,
+            needsInstance: false,
+        ) { _ in try getter() }
+    }
+
+    private mutating func addGlobal<Value: Encodable & SendableMetatype & ~Copyable>(
+        to type: any ModuleHost.Type,
+        name: String,
+        documentation: String?,
+        annotation: _ExportFunction.Annotation?,
+        needsInstance: Bool,
+        getter: @escaping @Sendable (borrowing(any ModuleHost)?) throws -> Value,
+    ) {
+        let field = Module.Global(
+            name: name,
+            documentation: documentation,
+            annotation: annotation ?? .init(Value.self),
+            needsInstance: needsInstance,
+        ) { instance, index, encoder in
+            try encoder.encode(getter(instance), at: index)
+        }
+        globals[ObjectIdentifier(type), default: []].append(field)
+    }
+}
+
+// MARK: Module.Catalog + Class registration
+
+extension Module.Catalog {
     mutating func addClass<Instance: _PClass>(
         _ type: Instance.Type,
         module: any ModuleHost.Type,
@@ -307,21 +347,21 @@ extension Module.Catalog: _ExportSink {
             name: name,
             documentation: documentation,
         )
-        exports.append(.classDefinition(definition))
+        definitions.append(definition)
     }
 
     mutating func addMethod<Instance: _PClass>(
         _ type: Instance.Type,
         function: Module.Function,
     ) {
-        exports.append(.method(ObjectIdentifier(type), function))
+        members.append(.method(ObjectIdentifier(type), function))
     }
 
     mutating func addInitializer<Instance: _PClass>(
         _ type: Instance.Type,
         function: Module.Function,
     ) {
-        exports.append(.initializer(ObjectIdentifier(type), function))
+        members.append(.initializer(ObjectIdentifier(type), function))
     }
 
     mutating func addProperty<Instance: _PClass>(
@@ -371,7 +411,7 @@ extension Module.Catalog: _ExportSink {
             getter: makeGetter(),
             setter: makeSetter(),
         )
-        exports.append(.property(ObjectIdentifier(type), property))
+        members.append(.property(ObjectIdentifier(type), property))
     }
 
     mutating func addStoredProperty<

@@ -180,8 +180,13 @@ find_child_locked(CPython_Subprocesses *scope, pid_t pid)
 }
 
 static inline bool
-manages_child(CPython_Subprocesses *scope, pid_t pid)
+can_wait_for_exit(CPython_Subprocesses *scope, pid_t pid, int options)
 {
+    // The two-step waitid/waitpid path only handles one child's exit.
+    if (scope == NULL || pid <= 0 || (options & ~WNOHANG) != 0) {
+        return false;
+    }
+
     pthread_mutex_lock(&scope->lock);
     bool managed = *find_child_locked(scope, pid) != NULL;
     pthread_mutex_unlock(&scope->lock);
@@ -246,8 +251,7 @@ pid_t
 CPython_WaitSubprocess(pid_t pid, int *status, int options)
 {
     CPython_Subprocesses *scope = CPython_CurrentSubprocesses();
-    // Only a wait for one child's exit can use the two-step waitid/waitpid path.
-    if (scope != NULL && pid > 0 && (options & ~WNOHANG) == 0 && manages_child(scope, pid)) {
+    if (can_wait_for_exit(scope, pid, options)) {
         return wait_for_child(scope, pid, status, options);
     }
 

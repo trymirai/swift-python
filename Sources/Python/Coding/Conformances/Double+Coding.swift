@@ -13,7 +13,7 @@ extension Double: Encodable {
 // MARK: - Double + Decodable
 
 extension Double: Decodable {
-    public init(from decoder: borrowing Decoder) throws {
+    public init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         self = try decoder.double()
     }
 }

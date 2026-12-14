@@ -1,6 +1,12 @@
 """Render Swift function, class and property metadata as stub declarations."""
 
-from ..exports.functions import identifier, is_reserved_member
+from ..exports.functions import (
+    Function,
+    identifier,
+    is_static_method,
+    parameter_groups,
+    validate_property_name,
+)
 from .annotations import Annotations
 from .formatting import documentation, function, indent
 
@@ -15,41 +21,49 @@ def render_function(
     receiver=False,
     returns=None,
 ) -> list[str]:
-    function_name, function_doc, result, asynchronous, parameters, _, _ = record
-    name = identifier(name or function_name)
-    parameters = [
-        (identifier(parameter), annotations.resolve(annotation), has_default)
-        for parameter, annotation, has_default, _ in parameters
-    ]
-    if parameters and parameters[0][0] == "self" and receiver:
-        parameters = parameters[1:]
+    exported = Function(*record)
+    name = identifier(name or exported.name)
+    parameters = exported.parameters[1:] if exported.has_receiver else exported.parameters
 
-    result = returns or annotations.resolve(result)
-    doc = doc if doc is not None else function_doc
-    if not _requires_overloads(parameters):
-        arguments = (["self"] if receiver else []) + [_parameter(p) for p in parameters]
+    def resolve(parameter):
+        label, annotation, has_default, _, _ = parameter
+        return identifier(label), annotations.resolve(annotation), has_default
+
+    positional, keywords = parameter_groups(parameters, resolve=resolve)
+    result = returns or annotations.resolve(exported.returns)
+    doc = doc if doc is not None else exported.documentation
+
+    def render(arguments, decorators, doc):
         return function(
-            name, arguments, result, asynchronous=asynchronous, doc=doc, decorators=decorators
-        )
-
-    # One disjoint overload per positional argument count also represents Swift's
-    # optional-before-required order without inventing a default for a required argument.
-    overload = annotations.import_module("typing", preferred="_typing") + ".overload"
-    lines = []
-    for count in range(len(parameters) + 1):
-        arguments = _overload_parameters(parameters, count, receiver)
-        if lines:
-            lines.append("")
-        lines += function(
             name,
             arguments,
             result,
-            asynchronous=asynchronous,
-            doc=doc if count == 0 else None,
-            decorators=(*decorators, overload),
+            asynchronous=exported.asynchronous,
+            doc=doc,
+            decorators=decorators,
         )
 
+    if not _requires_overloads(positional):
+        arguments = ["self"] if receiver else []
+        arguments.extend(_parameter(p) for p in positional)
+        arguments.extend(_keyword_parameters(keywords))
+        return render(arguments, decorators, doc)
+
+    # Each overload accepts a distinct positional count. A required parameter
+    # after a default stays required, even when the caller omits that default.
+    overload = annotations.import_module("typing", preferred="_typing") + ".overload"
+    parameters = positional + keywords
+    lines = []
+    for count in range(len(positional) + 1):
+        arguments = _overload_parameters(parameters, count, receiver)
+        if lines:
+            lines.append("")
+        lines += render(arguments, (*decorators, overload), doc if count == 0 else None)
     return lines
+
+
+def _keyword_parameters(parameters) -> list[str]:
+    return ["*", *(_parameter(p) for p in parameters)] if parameters else []
 
 
 def _overload_parameters(parameters, count: int, receiver: bool) -> list[str]:
@@ -57,8 +71,7 @@ def _overload_parameters(parameters, count: int, receiver: bool) -> list[str]:
     arguments += [_parameter(p, default=False) for p in parameters[:count]]
     if count:
         arguments.append("/")
-    if count < len(parameters):
-        arguments += ["*", *(_parameter(p) for p in parameters[count:])]
+    arguments.extend(_keyword_parameters(parameters[count:]))
     return arguments
 
 
@@ -89,31 +102,35 @@ def render_class(record, annotations: Annotations, bindings: dict) -> list[str]:
     members = documentation(doc)
     if members:
         members.append("")
-    if constructor is not None:
-        members += render_function(
-            constructor, annotations, name="__init__", receiver=True, returns="None"
-        )
-    else:
-        typing = annotations.import_module("typing", preferred="_typing")
-        members += function(
-            "__new__", ["cls", f"_unavailable: {typing}.Never", "/"], typing + ".Self"
-        )
+    members += _constructor(constructor, annotations)
 
     for property_record in sorted(properties, key=lambda record: record[0]):
         members += ["", *_property(property_record, annotations)]
     for method in sorted(methods, key=lambda record: record[0]):
-        if is_reserved_member(method[0]):
-            raise ValueError("Native classes do not export Python special methods")
-        members += ["", *render_function(method, annotations, receiver=True)]
+        members += ["", *_method(method, annotations)]
 
-    return [f"class {name}{bases}:", *indent(members or ["..."])]
+    return [f"class {name}{bases}:", *indent(members)]
+
+
+def _constructor(record, annotations: Annotations) -> list[str]:
+    if record is not None:
+        return render_function(record, annotations, name="__init__", receiver=True, returns="None")
+
+    # Without a Swift initializer only the bridge can create instances.
+    typing = annotations.import_module("typing", preferred="_typing")
+    return function("__new__", ["cls", f"_unavailable: {typing}.Never", "/"], typing + ".Self")
+
+
+def _method(record, annotations: Annotations) -> list[str]:
+    if is_static_method(record):
+        decorator = annotations.resolve(("staticmethod", []))
+        return render_function(record, annotations, decorators=(decorator,))
+    return render_function(record, annotations, receiver=True)
 
 
 def _property(record, annotations: Annotations) -> list[str]:
     name, doc, getter, setter = record
-    identifier(name)
-    if is_reserved_member(name):
-        raise ValueError("Reserved native property name")
+    validate_property_name(name)
 
     lines = render_function(
         getter,

@@ -66,6 +66,18 @@ failed:
     return NULL;
 }
 
+static inline SecPolicyRef
+create_verification_policy(X509_STORE_CTX *context)
+{
+    SSL *connection = X509_STORE_CTX_get_ex_data(context, SSL_get_ex_data_X509_STORE_CTX_idx());
+    if (connection == NULL) {
+        return SecPolicyCreateBasicX509();
+    }
+
+    // OpenSSL checks the hostname when it verifies the chain chosen by Security.
+    return SecPolicyCreateSSL(!SSL_is_server(connection), NULL);
+}
+
 static SecTrustRef
 create_system_trust(X509_STORE_CTX *context, X509 *leaf)
 {
@@ -74,24 +86,25 @@ create_system_trust(X509_STORE_CTX *context, X509 *leaf)
         return NULL;
     }
 
-    SSL *connection = X509_STORE_CTX_get_ex_data(context, SSL_get_ex_data_X509_STORE_CTX_idx());
-    // OpenSSL still checks hostnames and its configured verification flags below.
-    SecPolicyRef policy = connection == NULL ? SecPolicyCreateBasicX509()
-                                             : SecPolicyCreateSSL(!SSL_is_server(connection), NULL);
-    SecTrustRef trust = NULL;
-    if (policy != NULL) {
-        if (SecTrustCreateWithCertificates(certificates, policy, &trust) != errSecSuccess &&
-            trust != NULL) {
-            CFRelease(trust);
-            trust = NULL;
-        }
-        CFRelease(policy);
+    SecPolicyRef policy = create_verification_policy(context);
+    if (policy == NULL) {
+        CFRelease(certificates);
+        return NULL;
     }
+
+    SecTrustRef trust = NULL;
+    OSStatus status = SecTrustCreateWithCertificates(certificates, policy, &trust);
+    if (status != errSecSuccess && trust != NULL) {
+        CFRelease(trust);
+        trust = NULL;
+    }
+    CFRelease(policy);
     CFRelease(certificates);
     return trust;
 }
 
-static STACK_OF(X509) * copy_x509_chain(CFArrayRef certificates, CFIndex first, CFIndex end)
+static STACK_OF(X509) *
+copy_x509_chain(CFArrayRef certificates, CFIndex first, CFIndex end)
 {
     STACK_OF(X509) *result = sk_X509_new_null();
     if (result == NULL) {
@@ -132,14 +145,13 @@ verify_system_chain(X509_STORE_CTX *context, CFArrayRef chain, CFIndex count)
     STACK_OF(X509) *intermediates = copy_x509_chain(chain, 1, count - 1);
     CFRelease(chain);
 
+    int result = 0;
     if (anchors == NULL || intermediates == NULL) {
-        sk_X509_pop_free(anchors, X509_free);
-        sk_X509_pop_free(intermediates, X509_free);
         X509_STORE_CTX_set_error(context, X509_V_ERR_OUT_OF_MEM);
-        return 0;
+    } else {
+        result = verify_with_temporary_chain(context, anchors, intermediates);
     }
 
-    int result = verify_with_temporary_chain(context, anchors, intermediates);
     sk_X509_pop_free(intermediates, X509_free);
     sk_X509_pop_free(anchors, X509_free);
     return result;
@@ -177,7 +189,7 @@ verify_with_system_policy(X509_STORE_CTX *context, SecTrustRef trust)
         if (chain != NULL) {
             CFRelease(chain);
         }
-        // Only explicitly loaded CAs live in this store; Apple's roots are never copied into it.
+        // This store contains only explicitly loaded CAs. Apple's roots stay in Security.
         return X509_verify_cert(context);
     }
 

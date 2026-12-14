@@ -27,7 +27,7 @@ extension Environment {
 // MARK: - Environment.Configuration + Decodable
 
 extension Environment.Configuration: Decodable {
-    init(from decoder: borrowing Decoder) throws {
+    init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         let cache = try Runtime.Path(decoder.decode(String.self, forKey: "cache"))
         paths = Runtime.Paths(cacheDirectory: cache.file)
         abi = try decoder.decode([String].self, forKey: "abi")
@@ -41,7 +41,7 @@ extension Environment.Configuration: Decodable {
 // MARK: - Environment.BasePackage + Decodable
 
 extension Environment.BasePackage: Decodable {
-    init(from decoder: borrowing Decoder) throws {
+    init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         version = try decoder.decode(String.self, forKey: "version")
         requires = try decoder.decode([String].self, forKey: "requires")
         files = try decoder.decode([String].self, forKey: "files")

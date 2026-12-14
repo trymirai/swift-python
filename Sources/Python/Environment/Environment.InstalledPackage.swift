@@ -28,7 +28,7 @@ extension Environment.InstalledPackage: Encodable {
 // MARK: - Environment.InstalledPackage + Decodable
 
 extension Environment.InstalledPackage: Decodable {
-    init(from decoder: borrowing Decoder) throws {
+    init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         version = try decoder.decode(String.self, forKey: "version")
         url = try decoder.decode(String.self, forKey: "url")
         digest = try decoder.decode(String.self, forKey: "digest")

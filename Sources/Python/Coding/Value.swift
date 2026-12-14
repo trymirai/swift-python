@@ -45,7 +45,7 @@ extension Value: Encodable {
 // MARK: Decodable
 
 extension Value: Decodable {
-    public init(from decoder: borrowing Decoder) throws {
+    public init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         let object = try decoder.object()
         self = try object.value()
     }

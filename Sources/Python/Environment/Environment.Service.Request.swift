@@ -113,7 +113,7 @@ extension Environment.Service.Request where Reply == String {
 
 extension Environment.Service {
     struct None: Decodable, Sendable {
-        init(from decoder: borrowing Decoder) throws {
+        init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
             guard decoder.isNone else {
                 throw decoder.mismatch("None")
             }

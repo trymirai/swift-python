@@ -62,7 +62,7 @@ extension Reference: Encodable {
 // MARK: Decodable
 
 extension Reference: Decodable {
-    public init(from decoder: borrowing Decoder) throws {
+    public init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         let state = try Interpreter.Storage.requireCurrent()
         self = unsafe try state.references.retain(decoder.pointer)
     }

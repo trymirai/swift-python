@@ -41,18 +41,13 @@ extension PythonFunctionMacro: PeerMacro {
                 "A Python module function must be static; instance methods require PythonExportedClass.",
             )
         }
-        if owner.isExportedClass && isStatic {
-            throw MacroExpansionErrorMessage(
-                "Exported Python classes support instance methods only.",
-            )
-        }
 
         let function = try FunctionExpansion(declaration: method, owner: owner).source(
             attribute: attribute,
             isInstanceMethod: !isStatic,
         )
         let definition = if isStatic {
-            "collector.addFunction(module: \(owner.name).self, function: \(function))"
+            "collector.addFunction(on: \(owner.name).self, function: \(function))"
         } else {
             "collector.addMethod(\(owner.name).self, function: \(function))"
         }
@@ -107,9 +102,21 @@ private extension PythonFunctionMacro {
         }
         overload.attributes = method.attributes.filter { !bindingAttributes.contains($0.id) }
 
-        var parameters = overload.signature.parameterClause.parameters
-        let existingLocals = parameters.map { $0.secondName ?? $0.firstName }
-        var localNames = Set(existingLocals.map { $0.identifier?.name ?? $0.text })
+        let destination = appendSessionParameters(
+            to: &overload.signature.parameterClause.parameters,
+        )
+        let body = try importedBody(for: method, annotation: annotation, destination: destination)
+        overload.body = CodeBlockSyntax { body }
+        return [DeclSyntax(overload)]
+    }
+
+    static func appendSessionParameters(
+        to parameters: inout FunctionParameterListSyntax,
+    ) -> String {
+        var localNames = Set(parameters.map { parameter in
+            let name = parameter.secondName ?? parameter.firstName
+            return name.identifier?.name ?? name.text
+        })
 
         func append(_ parameter: FunctionParameterSyntax) -> String {
             let name = (parameter.secondName ?? parameter.firstName).text
@@ -135,12 +142,7 @@ private extension PythonFunctionMacro {
         let session = append("in session: Python::Session")
         let parent = append("from parent: Python::Context? = nil")
         let scope = append("scope: (any Swift::Sendable)? = nil")
-        overload.signature.parameterClause.parameters = parameters
-
-        let destination = ", in: \(session), from: \(parent), scope: \(scope)"
-        let body = try importedBody(for: method, annotation: annotation, destination: destination)
-        overload.body = CodeBlockSyntax { body }
-        return [DeclSyntax(overload)]
+        return ", in: \(session), from: \(parent), scope: \(scope)"
     }
 
     static func importedBody(

@@ -98,6 +98,7 @@ private class Counter {
         guard let reference = try self.callback else {
             return -1
         }
+
         let function = try context.object(reference)
         return try function().decode()
     }
@@ -192,33 +193,33 @@ func exportedClassHelpAndConstructorSignatures() async throws {
         from contextlib import redirect_stdout
         from inspect import Parameter, Signature, getmro, signature
         from io import StringIO
+        from unittest import TestCase
 
-        parameters = signature(Counter).parameters
-        assert list(parameters) == ['value', 'linkToSelf']
-        assert parameters['value'].annotation == 'int'
-        assert parameters['value'].default is not Parameter.empty
-        assert signature(Counter).return_annotation is Signature.empty
+        counter = signature(Counter)
+        assert list(counter.parameters) == ['value', 'linkToSelf']
+        assert counter.parameters['value'].annotation == 'int'
+        assert counter.parameters['value'].default is not Parameter.empty
+        assert counter.parameters['linkToSelf'].kind == Parameter.KEYWORD_ONLY
+        assert counter.return_annotation is Signature.empty
 
-        parameters = signature(Labeled).parameters
-        assert list(parameters) == ['value', 'label']
-        assert parameters['value'].default is Parameter.empty
-        assert parameters['label'].default is not Parameter.empty
+        labeled = signature(Labeled).parameters
+        assert list(labeled) == ['value', 'label']
+        assert labeled['value'].default is Parameter.empty
+        assert labeled['label'].default is not Parameter.empty
+        assert labeled['label'].kind == Parameter.KEYWORD_ONLY
+
         assert getmro(Counter) == (Counter, object)
         assert getmro(Labeled) == (Labeled, Counter, object)
 
         def check_returned_only(cls):
             variadic = (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)
             assert all(p.kind in variadic for p in signature(cls).parameters.values())
-            try:
-                cls(1)
-            except TypeError:
-                pass
-            else:
-                raise AssertionError('A returned-only class accepted construction')
+            TestCase().assertRaises(TypeError, cls, 1)
 
         def check_help(cls):
             assert cls.__new__.__module__ == cls.__module__
             assert cls.__new__.__qualname__ == f'{cls.__name__}.__new__'
+
             with redirect_stdout(StringIO()) as output:
                 help(cls)
             text = output.getvalue()
@@ -294,7 +295,7 @@ private func checkExportedAnnotations(in session: Python::Session) async throws 
 
 private func checkSelfLinkedCounter(in session: Python::Session) async throws {
     _ = try await session.evaluate("""
-    linked = Counter(12, True)
+    linked = Counter(12, linkToSelf=True)
     assert linked.value == 12 and linked.next is linked
     dead_linked = weakref.ref(linked)
     del linked
@@ -305,38 +306,30 @@ private func checkSelfLinkedCounter(in session: Python::Session) async throws {
 
 private func checkRejectedClassOperations(in session: Python::Session) async throws {
     _ = try await session.evaluate("""
-    rejected = [
-        (AttributeError, lambda: setattr(x, 'readOnlyValue', 8)),
-        (AttributeError, lambda: setattr(x, 'protectedValue', 22)),
-        (AttributeError, lambda: setattr(x, 'other', 1)),
+    from unittest import TestCase
 
-        (TypeError, lambda: setattr(Counter, 'extra', 1)),
-        (TypeError, lambda: ExistingInstance()),
-        (ValueError, lambda: Counter(-1, True)),
-        (TypeError, lambda: Counter('bad')),
-        (TypeError, lambda: x.increment(None)),
-        (TypeError, lambda: echoList([object()])),
-    ]
-    for expected_error, action in rejected:
-        try:
-            action()
-        except expected_error:
-            pass
-        else:
-            raise AssertionError(f"Expected {expected_error.__name__}")
+    rejects = TestCase().assertRaises
+    rejects(AttributeError, setattr, x, 'readOnlyValue', 8)
+    rejects(AttributeError, setattr, x, 'protectedValue', 22)
+    rejects(AttributeError, setattr, x, 'other', 1)
+    rejects(TypeError, setattr, Counter, 'extra', 1)
 
-    try:
+    rejects(TypeError, ExistingInstance)
+    rejects(ValueError, Counter, -1, linkToSelf=True)
+    rejects(TypeError, Counter, 'bad')
+    rejects(TypeError, x.increment, None)
+    rejects(TypeError, echoList, [object()])
+
+    with rejects(TypeError):
         class PythonChild(Counter):
             pass
-    except TypeError:
-        pass
-    else:
-        raise AssertionError("Expected Python subclasses of Counter to be rejected")
     """)
 }
 
 private func checkClassLifetimes(in session: Python::Session) async throws {
     _ = try await session.evaluate("""
+    from unittest import TestCase
+
     assert x.callback is None and x.invoke() == -1
     assert x.next is None and x.recall() is None
 
@@ -348,12 +341,9 @@ private func checkClassLifetimes(in session: Python::Session) async throws {
     assert x.invoke() == 11
 
     dead = weakref.ref(x)
-    try:
+    with TestCase().assertRaises(TypeError):
         x.next = object()
-    except TypeError:
-        assert x.next is x
-    else:
-        raise AssertionError("Expected a Counter")
+    assert x.next is x
     """)
 
     try await checkManagedPythonCounter(in: session)

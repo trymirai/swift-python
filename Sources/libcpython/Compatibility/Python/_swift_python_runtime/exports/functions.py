@@ -2,11 +2,18 @@
 
 import keyword
 import linecache
+from collections import namedtuple
 from functools import partial
 from inspect import Parameter, Signature
 from types import ModuleType
 
 from ..async_support import call_export
+
+# Field order follows Module.Metadata.Function on the Swift side.
+Function = namedtuple(
+    "Function",
+    "name documentation returns asynchronous parameters native index has_receiver",
+)
 
 
 class _SwiftDefault:
@@ -30,6 +37,41 @@ def module_parts(name: str) -> list[str]:
 
 def is_reserved_member(name: str) -> bool:
     return name.startswith("__") or name in ("_swift_peer", "_swift_fields")
+
+
+_RESERVED_METHODS = {
+    # Native construction, subclassing and destruction.
+    "__new__",
+    "__init__",
+    "__init_subclass__",
+    "__del__",
+    # Resolving a Swift receiver reads _swift_peer through normal attribute lookup.
+    "__getattribute__",
+    # Descriptors and metadata used by type creation and introspection.
+    "__class__",
+    "__dict__",
+    "__doc__",
+    "__module__",
+    "__qualname__",
+    "__signature__",
+    "__slots__",
+    "__weakref__",
+}
+
+
+def is_static_method(record) -> bool:
+    name, _, _, _, _, _, _, has_receiver = record
+
+    # Leave protocol checks to Python unless the bridge owns the method.
+    special = len(name) > 4 and name.endswith("__")
+    if is_reserved_member(name) and (not special or name in _RESERVED_METHODS):
+        raise ValueError(f"Reserved native method name {name!r}")
+    return not has_receiver
+
+
+def validate_property_name(name: str) -> None:
+    if is_reserved_member(identifier(name)):
+        raise ValueError("Reserved native property name")
 
 
 def require_free_name(module: ModuleType, name: str) -> None:
@@ -57,56 +99,99 @@ def _annotation(
         return None, None
 
     text, names = value
-    expression = text if names else repr(text)
+    if not names:
+        return text, repr(text)
+    return text, annotation_expression(text, names, imports, (function_name,))
 
+
+def annotation_expression(text, names, imports, reserved, *, local_module=None) -> str:
     for module, name in names:
         identifier(name)
         root = module_parts(module)[0]
+        if module == local_module:
+            text = text.replace(f"{module}.{name}", name)
+            continue
 
-        # Aliases protect names used by the generated signature and function globals.
-        needs_alias = root in (function_name, "__name__", "list", "dict")
+        # Keep the imports separate from the names exported by the host.
+        needs_alias = root in reserved or root in ("__name__", "list", "dict")
         alias = f"__swift_import_{len(imports)}" if needs_alias else None
         alias = imports.setdefault(module, alias)
         if alias:
-            expression = expression.replace(f"{module}.{name}", f"{alias}.{name}")
+            text = text.replace(f"{module}.{name}", f"{alias}.{name}")
 
-    return text, expression
+    return text
 
 
-def _bind_parameters(
-    parameters, native: bool, imports: dict[str, str | None], function_name: str
-) -> tuple[str, str, list, list[Parameter]]:
-    names = []
+def _bind_parameters(function: Function, imports: dict) -> tuple[str, list, list[Parameter]]:
     declarations = []
-
     defaults = []
     visible = []
 
-    for parameter, annotation, has_default, default in parameters:
-        parameter = identifier(parameter)
-        names.append(parameter)
+    def bind(record, kind):
+        name, annotation, has_default, default, _ = record
+        name = identifier(name)
+        display, expression = _annotation(annotation, imports, function.name)
+        declaration = f"{name}: {expression}" if expression else name
 
-        display_annotation, expression = _annotation(annotation, imports, function_name)
-        declaration = f"{parameter}: {expression}" if expression else parameter
-        bound_default = _DEFAULT if native else default
-
-        # Sentinels let the native binder check required arguments before evaluating Swift defaults.
-        if native or has_default:
+        # Swift checks required arguments before evaluating any default expressions.
+        bound_default = _DEFAULT if function.native else default
+        if function.native or has_default:
             declaration += f"=__swift_defaults[{len(defaults)}]"
             defaults.append(bound_default)
 
         declarations.append(declaration)
         visible.append(
             Parameter(
-                parameter,
-                Parameter.POSITIONAL_OR_KEYWORD,
+                name,
+                kind,
                 default=bound_default if has_default else Parameter.empty,
-                annotation=display_annotation or Parameter.empty,
+                annotation=display or Parameter.empty,
             )
         )
 
-    arguments = ", ".join(names) + ("," if names else "")
-    return arguments, ", ".join(declarations), defaults, visible
+    positional, keywords = parameter_groups(function.parameters)
+    for parameter in positional:
+        bind(parameter, Parameter.POSITIONAL_OR_KEYWORD)
+    if keywords:
+        declarations.append("*")
+        for parameter in keywords:
+            bind(parameter, Parameter.KEYWORD_ONLY)
+
+    return ", ".join(declarations), defaults, visible
+
+
+def parameter_groups(parameters, *, resolve=None) -> tuple[list, list]:
+    # Resolve stub annotations in declaration order so import aliases remain stable.
+    positional = []
+    keywords = []
+    for record in parameters:
+        _, _, _, _, keyword_only = record
+        group = keywords if keyword_only else positional
+        group.append(record if resolve is None else resolve(record))
+    return positional, keywords
+
+
+def _function_source(
+    function: Function, declarations: str, returns: str | None, imports: dict
+) -> str:
+    # Python puts keyword-only parameters last. Swift still needs declaration order.
+    arguments = ", ".join(parameter[0] for parameter in function.parameters)
+    if function.parameters:
+        arguments += ","
+
+    if function.asynchronous:
+        prefix = "async "
+        call = f"await __swift_call({function.index}, ({arguments}))"
+    else:
+        prefix = ""
+        call = f"__swift_invoke('call', {function.index}, ({arguments}))"
+
+    return_clause = f" -> {returns}" if returns else ""
+    definition = (
+        f"{prefix}def {function.name}({declarations}){return_clause}:\n"
+        f"    {function.documentation!r}\n    return {call}\n"
+    )
+    return f"{import_source(imports)}\n\n{definition}" if imports else definition
 
 
 class FunctionFactory:
@@ -116,33 +201,14 @@ class FunctionFactory:
 
         self.imports: dict[str, set[str]] = {}
 
-    def create(self, record, module: ModuleType, *, member: bool = False):
-        name, documentation, returns, asynchronous, parameters, native, index = record
-        name = identifier(name)
-        if member and is_reserved_member(name):
-            raise ValueError("Native classes do not export Python special methods")
-
+    def create(self, record, module: ModuleType):
+        function = Function(*record)
+        name = identifier(function.name)
         imports = {}
-        arguments, declarations, defaults, visible = _bind_parameters(
-            parameters, native, imports, name
-        )
-        return_annotation, return_expression = _annotation(returns, imports, name)
 
-        def render_source() -> str:
-            call = (
-                f"await __swift_call({index}, ({arguments}))"
-                if asynchronous
-                else f"__swift_invoke('call', {index}, ({arguments}))"
-            )
-            prefix = "async " if asynchronous else ""
-            return_clause = f" -> {return_expression}" if return_expression else ""
-            definition = (
-                f"{prefix}def {name}({declarations}){return_clause}:\n"
-                f"    {documentation!r}\n    return {call}\n"
-            )
-            return f"{import_source(imports)}\n\n{definition}" if imports else definition
-
-        source = render_source()
+        declarations, defaults, visible = _bind_parameters(function, imports)
+        annotation, expression = _annotation(function.returns, imports, name)
+        source = _function_source(function, declarations, expression, imports)
         if imports:
             self.imports.setdefault(module.__name__, set()).update(imports)
 
@@ -152,18 +218,14 @@ class FunctionFactory:
             "__swift_call": self._call_async,
             "__swift_invoke": self._invoke,
         }
-
-        filename = f"<swift:{module.__name__}.{name}:{index}>"
-        execute_source(source, filename, scope)
-
+        execute_source(source, f"<swift:{module.__name__}.{name}:{function.index}>", scope)
         result = scope.pop(name)
         del scope["__swift_defaults"]
 
         # Swift allows required parameters after defaults. Keep that order in introspection.
         result.__signature__ = Signature(
             visible,
-            return_annotation=return_annotation or Signature.empty,
+            return_annotation=annotation or Signature.empty,
             __validate_parameters__=False,
         )
-
         return result

@@ -19,10 +19,51 @@ struct PythonPropertyMacro: PeerMacro {
         if property.owner.isImportedClass {
             return try importedPeers(of: property, attribute: attribute)
         }
-        if PropertyDeclaration.usesPStorage(property.variable) {
+        if property.owner.isModule || property.isStatic {
+            return try valuePeers(of: property, attribute: attribute, in: context)
+        }
+
+        let usesStorage = PropertyDeclaration.usesPStorage(property.variable)
+        if usesStorage, !property.owner.isExtension {
             return try storedPeers(of: property, attribute: attribute, in: context)
         }
-        return try projectedPeers(of: property, attribute: attribute, in: context)
+
+        // A read-only extension member can belong to either a module or a class.
+        let setter = try property.projectedSetter(for: attribute)
+        if property.owner.isExtension, setter == nil {
+            return try valuePeers(of: property, attribute: attribute, in: context)
+        }
+        guard !usesStorage else {
+            throw MacroExpansionErrorMessage("Declare Python-stored properties in the class body.")
+        }
+        return try projectedPeers(of: property, setter: setter, attribute: attribute, in: context)
+    }
+
+    private static func valuePeers(
+        of property: PropertyDeclaration,
+        attribute: AttributeSyntax,
+        in context: some MacroExpansionContext,
+    ) throws -> [DeclSyntax] {
+        guard
+            attribute.argument(named: "access") != ".readWrite",
+            attribute.argument(named: "isReadOnly") != "false"
+        else {
+            throw MacroExpansionErrorMessage("Module globals have no Swift setter.")
+        }
+
+        let accessors = try property.synchronousAccessors()
+        let prefix = accessors.contains { $0.effectSpecifiers?.throwsClause != nil } ? "try " : ""
+        let owner = property.owner.name
+        let receiver = property.isStatic ? owner : "$0"
+
+        let definition = """
+        collector.addValue(
+            \(owner).self, name: \(property.pythonNameSource),
+            documentation: \(attribute.documentationSource),
+            annotation: \(property.projectedAnnotationSource),
+            getter: { \(prefix)\(receiver).\(property.swiftSpelling) })
+        """
+        return [registration(for: property, definition: definition, in: context)]
     }
 
     private static func importedPeers(
@@ -45,10 +86,10 @@ struct PythonPropertyMacro: PeerMacro {
 
     private static func projectedPeers(
         of property: PropertyDeclaration,
+        setter: String?,
         attribute: AttributeSyntax,
         in context: some MacroExpansionContext,
     ) throws -> [DeclSyntax] {
-        let setter = try property.projectedSetter(for: attribute)
         let name = property.pythonNameSource
         let documentation = attribute.documentationSource
         let annotation = property.projectedAnnotationSource
@@ -58,7 +99,9 @@ struct PythonPropertyMacro: PeerMacro {
         collector.addProperty(
             \(property.owner.name).self, name: \(name), documentation: \(documentation),
             annotation: \(annotation), isReadOnly: \(readOnly),
-            getter: { instance, _, encoder in try encoder.encode(instance.\(property.swiftSpelling)) },
+            getter: { instance, _, encoder in
+                try encoder.encode(instance.\(property.swiftSpelling))
+            },
             setter: \(setter ?? "nil"))
         """
         return [registration(for: property, definition: definition, in: context)]
@@ -69,10 +112,6 @@ struct PythonPropertyMacro: PeerMacro {
         attribute: AttributeSyntax,
         in context: some MacroExpansionContext,
     ) throws -> [DeclSyntax] {
-        guard !property.owner.isExtension else {
-            throw MacroExpansionErrorMessage("Declare Python-stored properties in the class body.")
-        }
-
         let (type, field) = try property.storageSource()
         let writers = writeMethods(
             for: property,
@@ -89,8 +128,10 @@ struct PythonPropertyMacro: PeerMacro {
         let readOnly = try property.readOnlySource(for: attribute)
 
         let definition = """
-        collector.addStoredProperty(\(property.owner.name).self, name: \(name), property: \(field),
-            documentation: \(documentation), annotation: .init((\(type)).self), isReadOnly: \(readOnly))
+        collector.addStoredProperty(
+            \(property.owner.name).self, name: \(name), property: \(field),
+            documentation: \(documentation),
+            annotation: .init((\(type)).self), isReadOnly: \(readOnly))
         """
         return writers + [registration(for: property, definition: definition, in: context)]
     }
@@ -200,14 +241,7 @@ private extension PropertyDeclaration {
     }
 
     private func canProjectSetter() throws -> Bool {
-        guard case let .accessors(accessors) = binding.accessorBlock?.accessors else {
-            return false
-        }
-
-        if accessors.contains(where: { $0.effectSpecifiers?.asyncSpecifier != nil }) {
-            throw MacroExpansionErrorMessage("Python properties must have synchronous accessors.")
-        }
-
+        let accessors = try synchronousAccessors()
         guard variable.bindingSpecifier.text != "let", !hasPrivateSetter else {
             return false
         }

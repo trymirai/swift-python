@@ -4,7 +4,13 @@ from collections import namedtuple
 from inspect import Signature
 from types import ModuleType
 
-from .functions import FunctionFactory, identifier, is_reserved_member, require_free_name
+from .functions import (
+    FunctionFactory,
+    identifier,
+    is_static_method,
+    require_free_name,
+    validate_property_name,
+)
 
 _PreparedClass = namedtuple(
     "_PreparedClass",
@@ -20,6 +26,17 @@ _PreparedClass = namedtuple(
 )
 
 
+class _ConstructorSignature:
+    __slots__ = ("signature",)
+
+    def __init__(self, constructor) -> None:
+        self.signature = constructor.__signature__.replace(return_annotation=Signature.empty)
+
+    def __get__(self, instance, owner):
+        # inspect.signature(instance) must fall through to the bound __call__.
+        return self.signature if instance is None else None
+
+
 class NativeClasses:
     def __init__(self, invoke, functions: FunctionFactory) -> None:
         self._invoke = invoke
@@ -32,21 +49,28 @@ class NativeClasses:
         key, base, name, documentation, constructor, methods, properties = record
         name = identifier(name)
 
-        create = self._functions.create
-        constructor = create(constructor, module) if constructor is not None else None
-        members = {method[0]: create(method, module, member=True) for method in methods}
+        if constructor is not None:
+            constructor = self._functions.create(constructor, module)
 
-        for record in properties:
-            property_name, descriptor = self._prepare_property(record, module)
-            members[property_name] = descriptor
+        members = self._prepare_methods(methods, module, name)
+        for field in properties:
+            attribute, descriptor = self._prepare_property(field, module)
+            members[attribute] = descriptor
 
         return _PreparedClass(module, key, base, name, documentation, constructor, members)
 
+    def _prepare_methods(self, methods, module: ModuleType, owner: str) -> dict:
+        members = {}
+        for method in methods:
+            static = is_static_method(method)
+            function = self._functions.create(method, module)
+            function.__qualname__ = f"{owner}.{function.__name__}"
+            members[function.__name__] = staticmethod(function) if static else function
+        return members
+
     def _prepare_property(self, record, module: ModuleType) -> tuple[str, property]:
         name, documentation, getter, setter = record
-        identifier(name)
-        if is_reserved_member(name):
-            raise ValueError("Reserved native property name")
+        validate_property_name(name)
 
         create = self._functions.create
         getter = create(getter, module)
@@ -64,9 +88,7 @@ class NativeClasses:
     def install(self, pending: list[_PreparedClass]) -> None:
         self._invoke("register_wrap", self.wrap)
 
-        self._install_pending(pending)
-
-    def _install_pending(self, pending: list[_PreparedClass]) -> None:
+        # Bases may be registered by another module later in the same batch.
         while pending:
             ready = []
             blocked = []
@@ -90,12 +112,31 @@ class NativeClasses:
         self._invoke("bind", wrapper)
         return wrapper
 
-    def _make_class(self, record: _PreparedClass) -> None:
-        module = record.module
-        name = record.name
-        constructor = record.constructor
-        base = self._types[record.base] if record.base is not None else object
+    def _subclass_hook(self, module: ModuleType, name: str) -> classmethod:
+        def init_subclass(cls, **kwargs) -> None:
+            """Python subclassing is unavailable."""
+            if not self._creating:
+                raise TypeError("Subclass native classes in Swift using PythonExportedClass")
 
+        init_subclass.__name__ = "__init_subclass__"
+        init_subclass.__qualname__ = f"{name}.__init_subclass__"
+        init_subclass.__module__ = module.__name__
+        return classmethod(init_subclass)
+
+    def _make_class(self, record: _PreparedClass) -> None:
+        module, name = record.module, record.name
+        base = self._types[record.base] if record.base is not None else object
+        native_type = self._create_type(record, base)
+
+        require_free_name(module, name)
+        self._types[record.key] = native_type
+        self._invoke("register_type", record.key, native_type)
+        self._invoke("freeze", native_type)
+        setattr(module, name, native_type)
+
+    def _create_type(self, record: _PreparedClass, base: type) -> type:
+        module, name = record.module, record.name
+        constructor = record.constructor
         native_type = None
 
         def new(cls: type, *args, **kwargs):
@@ -112,28 +153,19 @@ class NativeClasses:
         new.__module__ = module.__name__
 
         if constructor is not None:
-            record.members["__signature__"] = constructor.__signature__.replace(
-                return_annotation=Signature.empty
-            )
+            record.members["__signature__"] = _ConstructorSignature(constructor)
         elif getattr(base, "__signature__", None) is not None:
             # A returned-only subclass must not advertise its base's constructor.
             record.members["__signature__"] = None
 
+        # Subclasses inherit the peer storage and the subclassing check from the root.
+        slots = ()
         if record.base is None:
-            def init_subclass(cls, **kwargs) -> None:
-                """Python subclassing is unavailable."""
-                if not self._creating:
-                    raise TypeError("Subclass native classes in Swift using PythonExportedClass")
-
-            init_subclass.__name__ = "__init_subclass__"
-            init_subclass.__qualname__ = f"{name}.__init_subclass__"
-            init_subclass.__module__ = module.__name__
-            record.members["__init_subclass__"] = classmethod(init_subclass)
+            record.members["__init_subclass__"] = self._subclass_hook(module, name)
+            slots = ("_swift_peer", "_swift_fields", "__weakref__")
 
         record.members.update(
-            __slots__=(
-                ("_swift_peer", "_swift_fields", "__weakref__") if record.base is None else ()
-            ),
+            __slots__=slots,
             __module__=module.__name__,
             __doc__=record.documentation,
             __new__=staticmethod(new),
@@ -144,9 +176,4 @@ class NativeClasses:
             native_type = type(name, (base,), record.members)
         finally:
             self._creating = False
-
-        require_free_name(module, name)
-        self._types[record.key] = native_type
-        self._invoke("register_type", record.key, native_type)
-        self._invoke("freeze", native_type)
-        setattr(module, name, native_type)
+        return native_type

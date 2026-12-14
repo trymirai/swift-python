@@ -12,6 +12,7 @@ BUILTINS = {
     "list",
     "object",
     "property",
+    "staticmethod",
     "str",
     "tuple",
     "type",

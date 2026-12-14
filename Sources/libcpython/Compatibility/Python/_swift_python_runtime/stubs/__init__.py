@@ -30,7 +30,7 @@ def _class_metadata(records) -> tuple[dict, dict]:
     bindings = {}
     fields = {}
 
-    for module, _, _, _, classes in records:
+    for module, _, _, _, classes, _ in records:
         for key, _, name, _, _, _, properties in classes:
             bindings[key] = (module, name)
             fields[f"{module}.{name}"] = {
@@ -47,6 +47,5 @@ def _declare_parents(modules: dict[str, Module], bindings: dict, fields: dict) -
         for index in range(1, len(parts)):
             parent = ".".join(parts[:index])
             if parent not in modules:
-                modules[parent] = Module((parent, None, None, [], []), bindings, fields)
-            modules[parent].children.add(parts[index])
-            modules[parent].is_package = True
+                modules[parent] = Module((parent, None, None, [], [], None), bindings, fields)
+            modules[parent].add_child(parts[index])

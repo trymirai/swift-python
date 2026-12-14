@@ -28,13 +28,12 @@ struct ParameterExpansion {
         let parameterIndex = index + (hasReceiver ? 1 : 0)
         bindingArguments = "\(type), parameter: \(parameterIndex)\(defaultValueSource)"
 
-        let name = parameter.secondName?.text ?? parameter.firstName.text
-        let pName = name == "_" ? "arg\(index)" : name
         let isUnlabeled = parameter.firstName.text == "_"
+        let name = Self.pythonName(of: parameter, index: index)
 
         // Select the annotation overload while the declared parameter type is still concrete.
         metadataSource = """
-        .init(\(String(reflecting: pName)), as: .init(\(type)),
+        .init(\(String(reflecting: name)), as: .init(\(type)),
               hasDefaultValue: \(parameter.defaultValue != nil), isUnlabeled: \(isUnlabeled))
         """
 
@@ -60,6 +59,14 @@ struct ParameterExpansion {
             \(expression)
         }
         """
+    }
+
+    private static func pythonName(of parameter: FunctionParameterSyntax, index: Int) -> String {
+        // Unlabeled Swift arguments still need a name for Python keyword calls.
+        let label = parameter.firstName
+        let token = label.text == "_" ? parameter.secondName ?? label : label
+        let name = token.identifier?.name ?? token.text
+        return name == "_" ? "arg\(index)" : name
     }
 
     private static func requiresMutableSpan(_ parameter: FunctionParameterSyntax) throws -> Bool {

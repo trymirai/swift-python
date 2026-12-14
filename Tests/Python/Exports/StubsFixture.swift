@@ -3,6 +3,37 @@
 //
 
 import Python
+import SystemPackage
+import Testing
+
+func withGeneratedStubs(
+    for modules: [any Python::ModuleHost.Type],
+    _ check: @Sendable (FilePath) async throws -> Void,
+) async throws {
+    try await withTemporaryDirectory { root in
+        let destination = root.appending("typings")
+        try await Python::Stubs(modules).write(to: destination.string)
+        try await check(destination)
+    }
+}
+
+func expectStubFailure(
+    for module: any Python::ModuleHost.Type,
+    containing name: String? = nil,
+    sourceLocation: SourceLocation = #_sourceLocation,
+) async throws {
+    try await withTemporaryDirectory { root in
+        let error = try await #require(
+            throws: Python::Failure.self,
+            sourceLocation: sourceLocation,
+        ) {
+            try await Python::Stubs([module]).write(to: root.appending("typings").string)
+        }
+        if let name {
+            #expect(error.message.contains(name), sourceLocation: sourceLocation)
+        }
+    }
+}
 
 // MARK: - StubRoot
 
@@ -47,7 +78,7 @@ enum StubRecords {
     }
 
     @PythonFunction(documentation: "A default may precede a required Swift argument.")
-    static func unusual(optional: Int = 7, required: String) -> String {
+    static func unusual(_ optional: Int = 7, _ required: String) -> String {
         required
     }
 

@@ -9,6 +9,7 @@ public extension _ExportFunction {
     struct Parameter: Sendable {
         let name: String
         let kind: Kind
+        let isUnlabeled: Bool
 
         public static var receiver: Self {
             Self(name: "self", kind: .receiver)
@@ -32,7 +33,7 @@ public extension _ExportFunction {
             _ name: String,
             as type: T.Type,
             hasDefaultValue: Bool = false,
-            isUnlabeled: Bool = false,
+            isUnlabeled: Bool = true,
         ) {
             self.init(
                 name,
@@ -46,10 +47,10 @@ public extension _ExportFunction {
             _ name: String,
             as annotation: Annotation,
             hasDefaultValue: Bool = false,
-            isUnlabeled: Bool = false,
+            isUnlabeled: Bool = true,
         ) {
             let kind: Kind = if annotation.isContext {
-                .context(isUnlabeled: isUnlabeled)
+                .context
             } else {
                 .argument(
                     annotation: annotation,
@@ -57,12 +58,13 @@ public extension _ExportFunction {
                 )
             }
 
-            self.init(name: name, kind: kind)
+            self.init(name: name, kind: kind, isUnlabeled: isUnlabeled)
         }
 
-        private init(name: String, kind: Kind) {
+        private init(name: String, kind: Kind, isUnlabeled: Bool = true) {
             self.name = name
             self.kind = kind
+            self.isUnlabeled = isUnlabeled
         }
 
         var isInjected: Bool {
@@ -96,7 +98,7 @@ public extension _ExportFunction {
 extension _ExportFunction.Parameter {
     enum Kind: Sendable {
         case receiver
-        case context(isUnlabeled: Bool)
+        case context
         case argument(annotation: _ExportFunction.Annotation?, Default)
     }
 }

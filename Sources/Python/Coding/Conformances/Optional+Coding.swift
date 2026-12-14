@@ -18,7 +18,7 @@ extension Optional: Encodable where Wrapped: Encodable & ~Copyable {
 // MARK: - Optional + Decodable
 
 extension Optional: Decodable where Wrapped: Decodable & ~Copyable {
-    public init(from decoder: borrowing Decoder) throws {
+    public init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         self = decoder.isNone ? nil : try decoder.decode(Wrapped.self)
     }
 }

@@ -170,7 +170,7 @@ private extension Interpreter {
         let output: Output
         let exception: ExceptionDetail?
 
-        init(from decoder: borrowing Decoder) throws {
+        init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
             output = Output(
                 stdout: try decoder.decode(String.self, at: 0),
                 stderr: try decoder.decode(String.self, at: 1),
@@ -200,7 +200,7 @@ private extension Interpreter {
         let message: String
         let traceback: String
 
-        init(from decoder: borrowing Decoder) throws {
+        init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
             name = .init(rawValue: try decoder.decode(String.self, at: 0))
             message = try decoder.decode(String.self, at: 1)
             traceback = try decoder.decode(String.self, at: 2)

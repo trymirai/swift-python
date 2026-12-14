@@ -23,6 +23,7 @@ private enum CallbackAccess {
     static func members(_ date: Python::DateTime, counter: AccessCounter) async throws -> [Int] {
         let year = try date.year
         await Task.yield()
+
         try counter.$value { $0 + 1 }
         let parsed = try Python::Date.fromISOFormat("2024-02-29")
         return try [year, date.month, counter.value, parsed.day]
@@ -39,6 +40,15 @@ private enum CallbackAccess {
         await Task.yield()
 
         let month = try date.month
+        try await checkContextAccess(python, year: year, month: month)
+        return try [year, month, counter.value]
+    }
+
+    private static func checkContextAccess(
+        _ python: Python::Context,
+        year: Int,
+        month: Int,
+    ) async throws {
         try await python.set(year, forKey: "callback_year")
         let saved = try await python.get("callback_year", as: Int.self)
         try await python.remove("callback_year")
@@ -48,9 +58,12 @@ private enum CallbackAccess {
         guard try path.name == "today.txt", try created.day == 1, saved == year else {
             throw Python::Failure(.valueError, message: "Unexpected native value.")
         }
-        return try [year, month, counter.value]
     }
+}
 
+// MARK: CallbackAccess + Imported calls and cancellation
+
+extension CallbackAccess {
     @PythonFunction("read_text")
     static func readText(_ path: AccessPath) async throws -> String {
         await Task.yield()
@@ -85,7 +98,11 @@ private enum CallbackAccess {
         )
         signal.yield()
     }
+}
 
+// MARK: CallbackAccess + Retained values and expired callbacks
+
+extension CallbackAccess {
     @PythonFunction("saved_year")
     static func savedYear(_ python: Python::Context) async throws -> Int {
         let date: Python::DateTime = try requireScope(python, message: "Missing date.")
@@ -216,22 +233,31 @@ private final class EscapedCallback: Sendable {
     }
 }
 
+private func callbackSession() async throws -> Python::Session {
+    try await Python::Runtime().session(modules: [CallbackAccess.self])
+}
+
+private let counterSetup = """
+from callback_access import Counter, inspect
+from datetime import datetime, UTC
+
+counter = Counter(7)
+date = datetime(2026, 11, 11, tzinfo=UTC)
+"""
+
 @Test
 func nativeMembersWorkAcrossSwiftCallbackSuspension() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(
-        modules: [CallbackAccess.self],
-    )
+    let session = try await callbackSession()
     defer { await session.close() }
+
     let result = try await session.evaluate("""
-    from callback_access import Counter, inspect, members, sum
-    from datetime import datetime, UTC
-    counter = Counter(7)
-    date = datetime(2026, 11, 11, tzinfo=UTC)
-    assert await inspect(date, counter) == [2026, 11, 8]
+    \(counterSetup)
+    from callback_access import members, sum
+
+    assert await inspect(date, counter=counter) == [2026, 11, 8]
     assert counter.value == 8
     assert sum(20, 22) == 42
-    assert await members(date, counter) == [2026, 11, 9, 29]
+    assert await members(date, counter=counter) == [2026, 11, 9, 29]
     """)
     #expect(result.end == .finished)
 }
@@ -239,9 +265,9 @@ func nativeMembersWorkAcrossSwiftCallbackSuspension() async throws {
 @Test(.timeLimit(.minutes(1)))
 func inheritedCallbackAccessExpiresWhenItsExportReturns() async throws {
     let capture = EscapedCallback()
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(modules: [CallbackAccess.self])
+    let session = try await callbackSession()
     defer { await session.close() }
+
     let result = try await session.evaluate(
         """
         from callback_access import escape, expired
@@ -272,24 +298,19 @@ func synchronousCallbacksCannotInheritAnotherSessionsExport() async throws {
 
 @Test
 func nativeCallbackMutationsRemainAfterFailure() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(modules: [CallbackAccess.self])
+    let session = try await callbackSession()
     defer { await session.close() }
-    _ = try await session.evaluate("""
-    from callback_access import Counter, inspect
-    from datetime import datetime, UTC
-    counter = Counter(7)
-    date = datetime(2026, 11, 11, tzinfo=UTC)
+
+    _ = try await session.evaluate(counterSetup)
+    let error = try await session.requireFailure(evaluating: """
+    assert await inspect(date, counter=counter) == [2026, 11, 8]
+    raise ValueError("state remains")
     """)
-    await #expect(throws: Python::Failure.self) {
-        try await session.evaluate("""
-        assert await inspect(date, counter) == [2026, 11, 8]
-        raise ValueError("state remains")
-        """)
-    }
+    #expect(error.kind == .exception(.valueError))
+
     let result = try await session.evaluate("""
     assert counter.value == 8
-    assert await inspect(date, counter) == [2026, 11, 9]
+    assert await inspect(date, counter=counter) == [2026, 11, 9]
     """)
     #expect(result.end == .finished)
 }
@@ -333,7 +354,7 @@ private func withCallbackFile(
         let file = directory.appending(name)
         try await contents.write(toFileAt: file)
 
-        let session = try await Python::Runtime().session(modules: [CallbackAccess.self])
+        let session = try await callbackSession()
         defer { await session.close() }
 
         try await session.set(file.string, forKey: "filename")
@@ -398,8 +419,9 @@ func synchronousImportedFileAccessFinishesWithASerialCaller() async throws {
 
 @Test(.timeLimit(.minutes(1)))
 func synchronousImportedMethodsCanReenterAsyncSwiftExports() async throws {
-    let session = try await Python::Runtime().session(modules: [CallbackAccess.self])
+    let session = try await callbackSession()
     defer { await session.close() }
+
     try await session.initialize()
 
     let result = try await evaluateWithSerialCaller {
@@ -427,80 +449,83 @@ func synchronousImportedMethodsCanReenterAsyncSwiftExports() async throws {
 
 @Test(.timeLimit(.minutes(1)))
 func interruptionReachesEveryAttachedThread() async throws {
-    let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(2))
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(modules: [CallbackAccess.self])
+    let session = try await callbackSession()
     defer { await session.close() }
-    try await session.initialize()
-    let interrupted = try await runUntilInterrupted(
-        whenReady: signal,
+
+    try await interruptCallback(
+        """
+        import asyncio
+        from callback_access import spin, started
+
+        class Runner:
+            def spin(self):
+                started()
+                while True:
+                    pass
+
+        await asyncio.gather(spin(Runner()), spin(Runner()))
+        """,
+        in: session,
         signals: 2,
-    ) {
-        try await session.evaluate(
-            """
-            import asyncio
-            from callback_access import spin, started
+    )
 
-            class Runner:
-                def spin(self):
-                    started()
-                    while True:
-                        pass
-
-            await asyncio.gather(spin(Runner()), spin(Runner()))
-            """,
-            scope: signal.continuation,
-        )
-    }
-    #expect(interrupted.end == .stopped)
     let next = try await session.evaluate("assert 'Runner' in globals()")
     #expect(next.end == .finished)
 }
 
 @Test(.timeLimit(.minutes(1)))
 func synchronousSwiftExportsUseTaskCancellation() async throws {
-    let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(modules: [CallbackAccess.self])
+    let session = try await callbackSession()
     defer { await session.close() }
+
+    try await interruptCallback("from callback_access import spin_swift; spin_swift()", in: session)
+    try await expectStdout("42\n", from: "6 * 7", in: session)
+}
+
+private func interruptCallback(
+    _ source: String,
+    in session: Python::Session,
+    signals: Int = 1,
+    sourceLocation: SourceLocation = #_sourceLocation,
+) async throws {
+    let ready = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(signals))
     try await session.initialize()
 
-    let result = try await runUntilInterrupted(whenReady: signal) {
-        try await session.evaluate(
-            "from callback_access import spin_swift; spin_swift()",
-            scope: signal.continuation,
-        )
+    let result = try await runUntilInterrupted(
+        whenReady: ready,
+        signals: signals,
+        sourceLocation: sourceLocation,
+    ) {
+        try await session.evaluate(source, scope: ready.continuation)
     }
-    #expect(result.end == .stopped)
-    try await expectStdout("42\n", from: "6 * 7", in: session)
+    #expect(result.end == .stopped, sourceLocation: sourceLocation)
 }
 
 @Test
 func nativeCallbackRejectsReferencesFromAnExpiredGeneration() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(modules: [CallbackAccess.self])
+    let session = try await callbackSession()
     defer { await session.close() }
+
     _ = try await session.evaluate("from datetime import datetime; date = datetime(2026, 11, 11)")
     let date = try await session.get("date", as: Python::DateTime.self)
     _ = try await session.evaluate(
         "from callback_access import saved_year; assert await saved_year() == 2026",
         scope: date,
     )
+
     try await session.reset()
     let result = try await session.evaluate(
         """
         from callback_access import saved_year
-        try:
+        from unittest import TestCase
+
+        with TestCase().assertRaises(ReferenceError):
             await saved_year()
-        except ReferenceError:
-            pass
-        else:
-            raise AssertionError("An expired reference was accepted")
         """,
         scope: date,
     )
     #expect(result.end == .finished)
+
     await session.close()
     #expect(throws: Python::Failure.self) { try date.year }
 }
@@ -510,9 +535,9 @@ func nativeCallbackStreamsCloseEvenWhenItsContextIsRetained() async throws {
     try await withTemporaryDirectory { directory in
         let output = directory.appending("stdout.txt")
         let capture = RetainedCallback()
-        let runtime = try await Python::Runtime()
-        let session = try await runtime.session(modules: [CallbackAccess.self])
+        let session = try await callbackSession()
         defer { await session.close() }
+
         _ = try await session.evaluate(
             """
             import sys
@@ -533,18 +558,22 @@ func nativeCallbackStreamsCloseEvenWhenItsContextIsRetained() async throws {
 
         let descriptor = FileDescriptor(rawValue: Int32(retained.descriptor))
         try expectDescriptorReleased(descriptor, for: output)
-
         #expect(try await readText(at: output) == "native output\n")
     }
 }
 
-private func expectDescriptorReleased(_ descriptor: FileDescriptor, for path: FilePath) throws {
+private func expectDescriptorReleased(
+    _ descriptor: FileDescriptor,
+    for path: FilePath,
+    sourceLocation: SourceLocation = #_sourceLocation,
+) throws {
     let outputInfo = try path.stat()
     do {
         // Parallel tests can reuse a closed descriptor number for a different file.
         let current = try descriptor.stat()
-        #expect(current.deviceID != outputInfo.deviceID || current.inode != outputInfo.inode)
+        let reused = current.deviceID != outputInfo.deviceID || current.inode != outputInfo.inode
+        #expect(reused, sourceLocation: sourceLocation)
     } catch {
-        #expect(error == .badFileDescriptor)
+        #expect(error == .badFileDescriptor, sourceLocation: sourceLocation)
     }
 }

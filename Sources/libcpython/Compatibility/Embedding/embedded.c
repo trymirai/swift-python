@@ -118,6 +118,13 @@ is_resource_directory(PyObject *Py_UNUSED(self), PyObject *argument)
     return PyBool_FromLong(resource_is_in_directory(index, path, length));
 }
 
+static inline size_t
+child_name_length(const char *path)
+{
+    const char *slash = strchr(path, '/');
+    return slash == NULL ? strlen(path) : (size_t)(slash - path);
+}
+
 static int
 append_resource_name(PyObject *children, const char *child, size_t size)
 {
@@ -134,20 +141,22 @@ static int
 append_directory_children(PyObject *children, const char *path)
 {
     size_t length = strlen(path);
+    // The root has no leading slash in the embedded resource table.
     size_t prefix = length + (length != 0);
 
     const char *last = NULL;
     size_t last_size = 0;
+
     for (size_t index = directory_lower_bound(path, length);
          resource_is_in_directory(index, path, length); index++) {
         const char *child = CPythonEmbeddedResources[index].path + prefix;
-        const char *slash = strchr(child, '/');
-        size_t size = slash == NULL ? strlen(child) : (size_t)(slash - child);
+        size_t size = child_name_length(child);
 
         // Sorted paths place all descendants of a directory next to one another.
         if (last != NULL && size == last_size && strncmp(last, child, size) == 0) {
             continue;
         }
+
         if (append_resource_name(children, child, size) < 0) {
             return -1;
         }

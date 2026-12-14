@@ -112,8 +112,11 @@ extension PythonImportedClassMacro: ExtensionMacro {
 
 private extension PythonImportedClassMacro {
     static let referenceCodec = """
-    public init(from decoder: borrowing Python::Decoder) throws {
-        __p_reference = try Self._pDecodeReference(from: decoder)
+    public init(
+        from decoder: borrowing Python::Decoder,
+        in context: borrowing Python::Context
+    ) throws {
+        __p_reference = try Self._pDecodeReference(from: decoder, in: context)
     }
 
     public borrowing func encode(to encoder: inout Python::Encoder) throws {

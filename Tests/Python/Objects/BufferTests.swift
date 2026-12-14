@@ -10,7 +10,7 @@ import Testing
 private struct BufferScale: Python::Decodable {
     let amount: UInt8
 
-    init(from decoder: borrowing Python::Decoder) throws {
+    init(from decoder: borrowing Python::Decoder, in _: borrowing Python::Context) throws {
         amount = try decoder.decode(UInt8.self, forKey: "amount")
     }
 }
@@ -54,36 +54,32 @@ func exportedBufferArgumentsBorrowPythonStorage() async throws {
     try await evaluateInFreshSession(
         #"""
         import buffers, array
+        from unittest import TestCase
 
         values = bytearray([1, 2, 3])
         assert buffers.sum(values) == 6
-        buffers.scale(values, {'amount': 3})
+        buffers.scale(values, by={'amount': 3})
         assert values == bytearray([3, 6, 9])
+
         assert buffers.sum(b'abc') == 294
         assert buffers.sum(memoryview(values)) == 18
         assert buffers.sum(b'') == 0
         assert buffers.floating(array.array('d', [1.25, 2.5])) == 3.75
         assert buffers.text('Привет\x00🐍') == len('Привет\x00🐍'.encode())
 
-        rejected = [
-            ("bytes as a string", TypeError, lambda: buffers.text(b'bad')),
-            ("list as a buffer", BufferError, lambda: buffers.sum([1, 2])),
-            ("strided view", BufferError, lambda: buffers.sum(memoryview(values)[::2])),
-            ("wrong element type", BufferError, lambda: buffers.floating(array.array('f', [1]))),
-            ("unaligned view", BufferError,
-             lambda: buffers.floating(memoryview(bytearray(17))[1:].cast('d'))),
-            ("read-only exporter", BufferError, lambda: buffers.scale(b'abc', {'amount': 2})),
-            ("overlapping borrows", BufferError, lambda: buffers.overlap(values, memoryview(values))),
-        ]
-        for description, expected_error, action in rejected:
-            try:
-                action()
-            except expected_error:
-                pass
-            else:
-                raise AssertionError(f"Expected {expected_error.__name__} for {description}")
+        rejects = TestCase().assertRaises
+        rejects(TypeError, buffers.text, b'bad')
+        rejects(BufferError, buffers.sum, [1, 2])
+        rejects(BufferError, buffers.sum, memoryview(values)[::2])
+        rejects(BufferError, buffers.floating, array.array('f', [1]))
 
-        buffers.scale(values, {'amount': 2})
+        unaligned = memoryview(bytearray(17))[1:].cast('d')
+        rejects(BufferError, buffers.floating, unaligned)
+        rejects(BufferError, buffers.scale, b'abc', by={'amount': 2})
+        rejects(BufferError, buffers.overlap, values, memoryview(values))
+
+        # A failed borrow must leave the exporter writable.
+        buffers.scale(values, by={'amount': 2})
         assert values == bytearray([6, 12, 18])
         """#,
         modules: [BufferModule.self],
@@ -121,14 +117,14 @@ func objectFinalizersWaitForTheBufferBorrowToEnd() async throws {
 
 @Test
 func scopedSpansMutateAndReadPythonStorage() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session()
+    let session = try await Python::Runtime().session()
     defer { await session.close() }
 
     _ = try await session.evaluate("""
     values = bytearray([6, 12, 18])
     invalid_buffer = [1, 2]
     """)
+
     try await session.enqueue { context in
         let invalid = try context.object("invalid_buffer")
         try expectPythonFailure(.exception(.bufferError)) {
@@ -142,8 +138,10 @@ func scopedSpansMutateAndReadPythonStorage() async throws {
                 try context.set(span.count, forKey: "unsafe_reentry")
             }
         }
+
         let sum = try object.withSpan(as: UInt8.self, BufferModule.sum)
         #expect(sum == 66)
     }
+
     _ = try await session.evaluate("assert values == bytearray([6, 42, 18])")
 }

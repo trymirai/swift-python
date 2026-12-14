@@ -20,7 +20,7 @@ public extension _PClass {
         unsafe try encoder.replace(pointer)
     }
 
-    init(from decoder: borrowing Decoder) throws {
+    init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         let storage = try Interpreter.Storage.requireCurrent()
         guard
             let registry = storage.classRegistry,

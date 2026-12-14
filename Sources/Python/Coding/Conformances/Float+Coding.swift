@@ -13,7 +13,7 @@ extension Float: Encodable {
 // MARK: - Float + Decodable
 
 extension Float: Decodable {
-    public init(from decoder: borrowing Decoder) throws {
+    public init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         let value = try decoder.double()
         let converted = Float(value)
         guard !value.isFinite || converted.isFinite else {

@@ -15,7 +15,7 @@ extension Array: Encodable where Element: Encodable {
 // MARK: - Array + Decodable
 
 extension Array: Decodable where Element: Decodable {
-    public init(from decoder: borrowing Decoder) throws {
+    public init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         let count = try decoder.sequenceCount()
 
         if

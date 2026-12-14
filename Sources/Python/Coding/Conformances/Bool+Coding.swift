@@ -13,7 +13,7 @@ extension Bool: Encodable {
 // MARK: - Bool + Decodable
 
 extension Bool: Decodable {
-    public init(from decoder: borrowing Decoder) throws {
+    public init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         self = try decoder.bool()
     }
 }

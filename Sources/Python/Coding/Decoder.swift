@@ -25,15 +25,15 @@ public struct Decoder: ~Copyable, ~Escapable {
     }
 
     public borrowing func decode<T: Decodable & ~Copyable>(_ type: T.Type = T.self) throws -> T {
-        _ = try Interpreter.Storage.requireCurrent()
+        let storage = try Interpreter.Storage.requireCurrent()
 
-        // Use the attached thread's native stack check, including for user decoders.
+        // A custom decoder can recurse without ever entering a Python frame.
         guard unsafe Py_EnterRecursiveCall(" while decoding a Swift value") == 0 else {
             throw Object.failure("Recursive Python conversion.")
         }
         defer { Py_LeaveRecursiveCall() }
 
-        return try T(from: self)
+        return try T(from: self, in: Context(storage: storage))
     }
 
     // MARK: Scalar values

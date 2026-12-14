@@ -4,9 +4,10 @@
 
 // MARK: - Decodable
 
-/// Decodes a scoped Python value into Swift.
+/// A Swift value that can be decoded from a Python object.
 public protocol Decodable: ~Copyable {
-    init(from decoder: borrowing Decoder) throws
+    /// Nested values receive the same execution scope as the top-level value.
+    init(from decoder: borrowing Decoder, in context: borrowing Context) throws
 }
 
 extension Decodable where Self: ~Copyable {

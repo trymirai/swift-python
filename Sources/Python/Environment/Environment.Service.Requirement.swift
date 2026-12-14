@@ -7,7 +7,7 @@ extension Environment.Service {
         let name: String
         let declaration: String
 
-        init(from decoder: borrowing Decoder) throws {
+        init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
             name = try decoder.decode(String.self, forKey: "name")
             declaration = try decoder.decode(String.self, forKey: "declaration")
         }

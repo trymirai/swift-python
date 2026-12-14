@@ -111,7 +111,8 @@ returned coroutine or future before decoding it.
 `value(forKey:)` reads a mapping entry and `value(at:)` reads a sequence element.
 `valueIfPresent(forAttribute:)` returns `nil` for a missing attribute. An attribute set
 to `None` returns an `Object` that decodes to `nil` as `String?`. Custom Swift values
-can implement `Python::Encodable` and `Python::Decodable`.
+can implement `Python::Encodable` and `Python::Decodable`. The decoder passes the
+current `Context` to `init(from:in:)`.
 
 ### Typed bindings
 
@@ -198,13 +199,22 @@ Both immutable `bytes` and a strided view such as `memoryview(pixels)[::2]` rais
 `BufferError` when passed to `invert`. Use `Span<UInt8>` for contiguous read-only
 data. Call back into Python after the borrow ends.
 
+Swift argument labels become keyword-only parameters. Python can call
+`scale(_ value: Int, by factor: Int)` as `scale(3, by=2)`.
+
 Python can `await` an `async` Swift export. If the export takes a `Context`, the bridge
 supplies it so Swift can call back into Python. To raise a Python `ValueError`, throw
-`Python::Failure(.valueError, message: "empty image")`. [Callback examples](Tests/Python/Exports/CallbackAccessTests.swift)
+`Python::Failure(.valueError, message: "empty image")`.
 
-Use `@PythonExportedClass` for a Swift class with a Python initializer, properties, or
-methods. Use `@PythonProperty(access: .readOnly)` to hide a setter from Python.
-To hold an exported instance across calls, `Python::Managed` retains its Python wrapper. [Exported class example](Tests/Python/Exports/ClassTests.swift)
+Use `@PythonProperty` for module globals. To read `context.scope` at startup,
+define `init(in:)` on the module.
+
+Export a Swift class with `@PythonExportedClass`. Mark its initializer with
+`@PythonInit` and its static or instance methods with `@PythonFunction`.
+For example, `@PythonFunction("__len__")` lets Python call `len(obj)`.
+
+Use `@PythonProperty(access: .readOnly)` to hide a setter from Python.
+`Python::Managed` retains the Python wrapper across calls.
 
 Generate type hints with `try await Python::Stubs([ImageTools.self]).write(to: directory)`.
 The generator replaces the contents of that directory with `.pyi` files.

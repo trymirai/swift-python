@@ -4,10 +4,19 @@
 
 /// Defines an importable module that the host selects through `modules`.
 ///
-/// Optional source runs in the module's namespace after Swift exports are installed
-/// and before session startup. Imported types in the exports supply lazy
-/// imports for the source where their module names are available.
-@attached(member, names: named(_pModuleName), named(_pModuleDocumentation), named(_pModuleSource))
+/// The optional source runs after Swift exports are installed and before session startup.
+/// It can use lazy imports from exported type annotations when their names are available.
+///
+/// Each interpreter generation reads all instance `@PythonProperty` values from one
+/// module instance. The bridge prefers `init(in:)` to `init()` so you can read the
+/// startup scope. Static properties need no instance. Stub generation skips all getters.
+@attached(
+    member,
+    names: named(_pModuleName),
+    named(_pModuleDocumentation),
+    named(_pModuleSource),
+    named(_pMakeModule)
+)
 @attached(extension, conformances: ModuleHost)
 public macro PythonExportedModule(
     _ name: String,
@@ -51,7 +60,7 @@ public macro PythonExportedClass(
     Encodable,
     Decodable,
     Sendable,
-    names: named(init(from:)),
+    names: named(init(from:in:)),
     named(encode(to:)),
     named(callAsFunction(_:))
 )
@@ -62,7 +71,14 @@ public macro PythonImportedClass(
 
 /// Exports a Swift implementation or binds a throwing signature to a Python method.
 ///
-/// An exported function can receive a `Context` as its first unlabeled argument.
+/// The bridge supplies an exported function's leading `_ context: Context` argument.
+/// Python callers can pass other unlabeled parameters by position or by name.
+/// Labeled parameters are keyword-only and use the Swift argument label.
+///
+/// Static functions on exported classes become Python static methods.
+/// Python checks special methods such as `__len__` and `__call__` when used.
+/// The bridge reserves `__new__`, `__init__`, `__init_subclass__`, `__del__`,
+/// `__getattribute__` and class metadata.
 ///
 /// Declare imported functions without a body. Unlabeled arguments are positional and
 /// labels supply Python keywords. Async instance methods run on the object's session
@@ -84,6 +100,7 @@ public macro PythonFunction(
 /// positional and keyword argument rules as `@PythonFunction`.
 ///
 /// On an exported class, provide the synchronous initializer body. It can receive a `Context`.
+/// Labeled arguments are keyword-only in Python.
 @attached(peer, names: prefixed(__p_))
 public macro PythonInit(documentation: String? = nil) = #externalMacro(
     module: "PythonMacros",
@@ -102,7 +119,10 @@ public enum PropertyAccess: Sendable {
 /// a throwing Swift writer such as `$name(_:)`. It accepts a new value or a transform
 /// of the current value.
 ///
-/// On exports, `.readOnly` hides the setter from Python. Swift can still initialize
+/// On an exported module, the initial value becomes a Python global. Reassigning
+/// the global in Python does not call a Swift setter.
+///
+/// On an exported class, `.readOnly` hides the setter from Python. Swift can still initialize
 /// Python-backed storage. A projected `.readWrite` property needs a visible Swift setter.
 @attached(peer, names: prefixed(__p_), prefixed(`$`))
 public macro PythonProperty(

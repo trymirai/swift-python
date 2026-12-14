@@ -48,7 +48,7 @@ extension Environment.Manifest: Encodable {
 // MARK: - Environment.Manifest + Decodable
 
 extension Environment.Manifest: Decodable {
-    init(from decoder: borrowing Decoder) throws {
+    init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         abi = try decoder.decode([String].self, forKey: "abi")
         fingerprint = try decoder.decode(String?.self, forKey: "fingerprint")
 
@@ -84,8 +84,8 @@ extension Environment.Publication: Encodable {
 // MARK: - Environment.Publication + Decodable
 
 extension Environment.Publication: Decodable {
-    init(from decoder: borrowing Decoder) throws {
-        let manifest = try Environment.Manifest(from: decoder)
+    init(from decoder: borrowing Decoder, in context: borrowing Context) throws {
+        let manifest = try Environment.Manifest(from: decoder, in: context)
         let name = try decoder.decode(String?.self, forKey: "active")
         let active = name.flatMap(Environment.Slot.init(rawValue:))
 

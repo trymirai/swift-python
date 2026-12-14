@@ -9,7 +9,7 @@ public extension Encodable where Self: FixedWidthInteger {
 }
 
 public extension Decodable where Self: FixedWidthInteger {
-    init(from decoder: borrowing Decoder) throws {
+    init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
         self = try decoder.integer()
     }
 }

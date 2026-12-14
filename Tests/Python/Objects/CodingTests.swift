@@ -17,7 +17,7 @@ private struct CodingPoint: Python::Encodable, Python::Decodable, Sendable, Equa
         self.labels = labels
     }
 
-    init(from decoder: borrowing Python::Decoder) throws {
+    init(from decoder: borrowing Python::Decoder, in _: borrowing Python::Context) throws {
         x = try decoder.decode(Int.self, forKey: "x")
         labels = try decoder.decode([String].self, forKey: "labels")
     }
@@ -37,7 +37,7 @@ private struct CodingPacket: ~Copyable, Sendable, Python::Encodable, Python::Dec
         self.count = count
     }
 
-    init(from decoder: borrowing Python::Decoder) throws {
+    init(from decoder: borrowing Python::Decoder, in _: borrowing Python::Context) throws {
         count = try decoder.decode()
     }
 
@@ -229,8 +229,8 @@ func attributesSupportNULAndModuleNamesRejectIt() async throws {
 
 @Test
 func dictionaryKeyCollisionsThrow() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(.source(#"data = {'\u00e9': None, 'e\u0301': 2}"#))
+    let source = #"data = {'\u00e9': None, 'e\u0301': 2}"#
+    let session = try await Python::Runtime().session(.source(source))
     defer { await session.close() }
 
     try await session.expectRejection("data", as: [String: Int?].self, .valueError)
@@ -253,8 +253,7 @@ private struct RecoveringEncoding: Python::Encodable {
 
 @Test
 func encoderCanRecoverFromAnInvalidContainerShape() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(.source("pair = (0, 1)"))
+    let session = try await Python::Runtime().session(.source("pair = (0, 1)"))
     defer { await session.close() }
 
     try await session.enqueue { context in
@@ -373,16 +372,13 @@ func pythonReferencesAreInterpreterBound() async throws {
 
 @Test(.timeLimit(.minutes(1)))
 func asynchronousContextOperationsUseSeparateQueueTurns() async throws {
-    let runtime = try await Python::Runtime()
     let starts = Mutex(0)
-    let initialize = Python::Module.Function(
-        "initialize",
-        synchronous: { _ in
-            starts.withLock { $0 += 1 }
-            return .none
-        },
-    )
-    let session = try await runtime.session(
+    let initialize = Python::Module.Function("initialize", synchronous: { _ in
+        starts.withLock { $0 += 1 }
+        return .none
+    })
+
+    let session = try await Python::Runtime().session(
         .source("import startup_probe; startup_probe.initialize()"),
         moduleDefinitions: [.init("startup_probe", functions: [initialize])],
     )
@@ -417,6 +413,7 @@ private func checkResetBetweenWrites(
     let old: Int = try await session.get("old")
     #expect(old == 1)
 
+    // Reset invalidates references immediately. Startup waits for the next write.
     try await session.reset()
     try await expectPythonFailure(.exception(.referenceError)) {
         _ = try await session.call(previous, arguments: ["abc"], as: Int.self)
@@ -425,6 +422,7 @@ private func checkResetBetweenWrites(
 
     pause.resume()
     try await pending.value
+
     #expect(try await session.get("old", as: Int.self) == 2)
     #expect(starts.withLock { $0 } == 2)
 }
@@ -442,6 +440,7 @@ func typedExportedFunctions() async throws {
     assert typed.next() == 1
     assert typed.next() == 2
     assert typed.next(value=40) == 40
+
     assert await typed.point({'x': 41, 'labels': ['a']}) == {'x': 42, 'labels': ['a']}
 
     typed.injected(42)

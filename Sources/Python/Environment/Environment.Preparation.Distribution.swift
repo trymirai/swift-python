@@ -12,7 +12,7 @@ extension Environment.Preparation {
         let directory: Runtime.Path
         let files: [Member]
 
-        init(from decoder: borrowing Decoder) throws {
+        init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
             record = try decoder.decode(Environment.InstalledPackage.self, forKey: "record")
             directory = try Runtime.Path(decoder.decode(String.self, forKey: "directory"))
             files = try decoder.decode([Member].self, forKey: "files")
@@ -26,7 +26,7 @@ extension Environment.Preparation.Distribution {
     struct Member: Decodable, Sendable {
         let path: FilePath
 
-        init(from decoder: borrowing Decoder) throws {
+        init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
             let string = try decoder.string()
             guard Self.isValidPath(string) else {
                 throw Failure(.valueError, message: "Invalid wheel member: \(string)")

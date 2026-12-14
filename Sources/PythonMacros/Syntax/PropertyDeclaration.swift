@@ -9,8 +9,8 @@ import SwiftSyntaxMacros
 struct PropertyDeclaration {
     let variable: VariableDeclSyntax
     let binding: PatternBindingSyntax
-    let owner: ExportScope.Owner
 
+    let owner: ExportScope.Owner
     let name: String
     let swiftSpelling: String
 
@@ -24,18 +24,18 @@ struct PropertyDeclaration {
             let binding = variable.bindings.first,
             let identifier = binding.pattern.as(IdentifierPatternSyntax.self)?.identifier,
             let owner = scope.owner,
-            owner.isImportedClass || !variable.modifiers.declaresStaticMember,
-            owner.isExportedClass || owner.isExtension || owner.isImportedClass
+            !owner.isExportedClass || !variable.modifiers.declaresStaticMember,
+            owner.isExportedClass || owner.isExtension || owner.isImportedClass || owner.isModule
         else {
             throw MacroExpansionErrorMessage(
-                "PythonProperty requires a member of a PythonImportedClass or PythonExportedClass.",
+                "PythonProperty requires a Python class or exported module.",
             )
         }
 
         self.variable = variable
         self.binding = binding
-        self.owner = owner
 
+        self.owner = owner
         self.name = identifier.identifier?.name ?? identifier.text
         self.swiftSpelling = identifier.trimmedDescription
     }
@@ -71,6 +71,16 @@ struct PropertyDeclaration {
         return variable.modifiers.first { levels.contains($0.name.text) }?.name.text
     }
 
+    func synchronousAccessors() throws -> AccessorDeclListSyntax {
+        guard case let .accessors(accessors) = binding.accessorBlock?.accessors else {
+            return []
+        }
+        if accessors.contains(where: { $0.effectSpecifiers?.asyncSpecifier != nil }) {
+            throw MacroExpansionErrorMessage("Python properties must have synchronous accessors.")
+        }
+        return accessors
+    }
+
     func importedTypeSource() throws -> String {
         guard let type = uninitializedVariableType else {
             throw MacroExpansionErrorMessage(
@@ -95,7 +105,8 @@ struct PropertyDeclaration {
         }
 
         let typeSource = type.concreteSpelling(owner: owner.name)
-        let key = "Swift::String(reflecting: \(owner.name).self) + \(String(reflecting: "." + swiftSpelling))"
+        let suffix = String(reflecting: "." + swiftSpelling)
+        let key = "Swift::String(reflecting: \(owner.name).self) + \(suffix)"
         let field = "Python::Object.Property<(\(typeSource))>(\(key))"
 
         return (typeSource, field)

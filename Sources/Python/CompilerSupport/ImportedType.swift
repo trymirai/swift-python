@@ -94,11 +94,14 @@ public extension _PImported {
     }
 
     @_documentation(visibility: internal)
-    static func _pDecodeReference(from decoder: borrowing Decoder) throws -> Reference {
+    static func _pDecodeReference(
+        from decoder: borrowing Decoder,
+        in context: borrowing Context,
+    ) throws -> Reference {
         let object = try decoder.object()
         try requireInstance(object)
 
-        return try Reference(from: decoder)
+        return try Reference(from: decoder, in: context)
     }
 
     @_lifetime(borrow owner)

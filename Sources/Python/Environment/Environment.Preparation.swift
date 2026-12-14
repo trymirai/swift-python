@@ -10,20 +10,14 @@ extension Environment {
         case requiresReset
         case resolved(Resolution)
 
-        init(from decoder: borrowing Decoder) throws {
+        init(from decoder: borrowing Decoder, in _: borrowing Context) throws {
             switch try decoder.decode(String.self, forKey: "status") {
             case "unchanged":
                 self = .unchanged
             case "requires_reset":
                 self = .requiresReset
             case "resolved":
-                self = try .resolved(Resolution(
-                    fingerprint: decoder.decode(String.self, forKey: "fingerprint"),
-                    distributions: decoder.decode(
-                        [String: Distribution].self,
-                        forKey: "distributions",
-                    ),
-                ))
+                self = try .resolved(Resolution(from: decoder))
             default:
                 throw decoder.mismatch("package preparation status")
             }
@@ -37,5 +31,10 @@ extension Environment.Preparation {
     struct Resolution: Sendable {
         let fingerprint: String
         let distributions: [String: Distribution]
+
+        init(from decoder: borrowing Decoder) throws {
+            fingerprint = try decoder.decode(String.self, forKey: "fingerprint")
+            distributions = try decoder.decode([String: Distribution].self, forKey: "distributions")
+        }
     }
 }

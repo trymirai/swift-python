@@ -17,6 +17,14 @@ public struct _ExportFunction: Sendable {
     let usesSwiftBinding: Bool
     let body: Body
 
+    var hasReceiver: Bool {
+        if case .receiver? = parameters.first?.kind {
+            true
+        } else {
+            false
+        }
+    }
+
     public static func makeOperation<Result: Encodable & Sendable>(
         _ body: @escaping @Sendable () async throws -> Result,
     ) -> AsyncOperation {

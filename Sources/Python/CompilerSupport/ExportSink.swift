@@ -2,11 +2,29 @@
 //  Created by Anton Spivak
 //
 
+// MARK: - _ExportSink
+
 @_documentation(visibility: internal)
 public protocol _ExportSink {
     mutating func addFunction(
-        module: any ModuleHost.Type,
+        on module: any ModuleHost.Type,
         function: _ExportFunction,
+    )
+
+    mutating func addValue<Host: ModuleHost, Value: Encodable & SendableMetatype & ~Copyable>(
+        _ type: Host.Type,
+        name: String,
+        documentation: String?,
+        annotation: _ExportFunction.Annotation?,
+        getter: @escaping @Sendable (borrowing Host) throws -> Value,
+    )
+
+    mutating func addValue<Value: Encodable & SendableMetatype & ~Copyable>(
+        _ type: any ModuleHost.Type,
+        name: String,
+        documentation: String?,
+        annotation: _ExportFunction.Annotation?,
+        getter: @escaping @Sendable () throws -> Value,
     )
 
     mutating func addClass<Instance: _PClass>(
@@ -47,4 +65,35 @@ public protocol _ExportSink {
         annotation: _ExportFunction.Annotation,
         isReadOnly: Bool,
     )
+}
+
+// An extension's syntax doesn't say whether it extends a module or a class.
+// The generated call uses overload resolution to select the class binding here.
+public extension _ExportSink {
+    @_documentation(visibility: internal)
+    mutating func addValue<Instance: _PClass, Value: Encodable & SendableMetatype & ~Copyable>(
+        _ type: Instance.Type,
+        name: String,
+        documentation: String?,
+        annotation: _ExportFunction.Annotation?,
+        getter: @escaping @Sendable (borrowing Instance) throws -> Value,
+    ) {
+        addProperty(
+            type,
+            name: name,
+            documentation: documentation,
+            annotation: annotation,
+            isReadOnly: true,
+            getter: { instance, _, encoder in try encoder.encode(getter(instance)) },
+            setter: nil,
+        )
+    }
+
+    @_documentation(visibility: internal)
+    mutating func addFunction<Instance: _PClass>(
+        on type: Instance.Type,
+        function: _ExportFunction,
+    ) {
+        addMethod(type, function: function)
+    }
 }

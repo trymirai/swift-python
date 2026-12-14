@@ -90,16 +90,14 @@ discover_image(const struct mach_header *header, intptr_t slide)
 static void
 initialize_discovery(void)
 {
-    // dyld also visits loaded images; they must stay loaded while sessions use their exports.
+    // dyld also visits existing images. Sessions rely on their exports remaining loaded.
     _dyld_register_func_for_add_image(discover_image);
 }
 #endif
 
-static CPython_ExportRegistration *
-snapshot_exports(size_t *snapshot_count)
+static inline size_t
+export_count_locked(void)
 {
-    pthread_mutex_lock(&export_lock);
-
     size_t count = 0;
     for (ExportNode *node = exports; node != NULL; node = node->next) {
         if (count == SIZE_MAX / sizeof(CPython_ExportRegistration)) {
@@ -107,7 +105,15 @@ snapshot_exports(size_t *snapshot_count)
         }
         count++;
     }
+    return count;
+}
 
+static CPython_ExportRegistration *
+snapshot_exports(size_t *snapshot_count)
+{
+    // Keep the same list for both passes. dyld can register another image concurrently.
+    pthread_mutex_lock(&export_lock);
+    size_t count = export_count_locked();
     CPython_ExportRegistration *snapshot = count == 0 ? NULL : malloc(count * sizeof(*snapshot));
     if (count != 0 && snapshot == NULL) {
         abort();
@@ -130,8 +136,8 @@ CPython_DiscoverExports(void *collector, CPython_ExportConsumer consume)
 #if defined(__APPLE__) && defined(__MACH__)
     pthread_once(&discovery_once, initialize_discovery);
 #endif
-    // Swift metadata access and user definitions happen outside loader callbacks
-    // and outside the registry mutex.
+
+    // Resolving Swift metadata can load another image and reenter registration.
     size_t count;
     CPython_ExportRegistration *snapshot = snapshot_exports(&count);
     for (size_t i = 0; i < count; ++i) {
