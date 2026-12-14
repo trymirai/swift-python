@@ -12,24 +12,24 @@ public import Foundation
 /// Access its synchronous properties and methods inside `Session.enqueue` or a Swift export.
 @PythonImportedClass(module: "datetime", name: "datetime")
 public struct DateTime {
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var year: Int
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var month: Int
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var day: Int
 
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var hour: Int
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var minute: Int
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var second: Int
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var microsecond: Int
 
     /// Identifies the earlier (0) or later (1) occurrence of a repeated local time.
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var fold: Int
 
     /// Creates a naive datetime from its calendar and clock components.
@@ -64,7 +64,6 @@ public struct DateTime {
         try self.init(timestamp: seconds, utcOffset: 0, in: context)
     }
 
-    /// Parses a Python ISO datetime in the supplied context.
     public init(isoFormat text: String, in context: Context) throws {
         self = try context.call(Self.self, method: "fromisoformat", arguments: [text])
     }
@@ -94,17 +93,21 @@ public struct DateTime {
 private extension DateTime {
     init(timestamp: Double, utcOffset: Int, in context: Context) throws {
         self = try context.withAccess { context in
-            let module = try context.import(module: "datetime")
-            let delta = try module.value(forAttribute: "timedelta")
-            let timeZone = try module.value(forAttribute: "timezone")
-
-            let offset = try delta(keywords: [("seconds", utcOffset)])
-            let zone = try timeZone(offset)
-
+            let zone = try Self.timeZone(offset: utcOffset, in: context)
             let dateTime = try Self.pythonClass(in: context)
             return try dateTime(methodNamed: "fromtimestamp")(context.encode(timestamp), zone)
                 .decode(as: Self.self)
         }
+    }
+
+    @_lifetime(borrow context)
+    static func timeZone(offset seconds: Int, in context: borrowing Context) throws -> Object {
+        let module = try context.import(module: "datetime")
+        let delta = try module.value(forAttribute: "timedelta")
+        let timeZone = try module.value(forAttribute: "timezone")
+
+        let offset = try delta(keywords: [("seconds", seconds)])
+        return try timeZone(offset)
     }
 }
 
@@ -124,7 +127,6 @@ public extension DateTime {
         )
     }
 
-    /// Converts to a Foundation instant using Python's timestamp semantics.
     func foundationDate() throws -> Foundation::Date {
         try Foundation::Date(self)
     }
@@ -156,14 +158,15 @@ public extension Foundation::TimeZone {
             return nil
         }
 
-        // A named zone preserves its transition rules when Foundation recognizes its key.
-        let identifier = try? datetime.value(forAttribute: "tzinfo")
-            .value(forAttribute: "key")
-            .decode(as: String.self)
-        if let identifier, let zone = TimeZone(identifier: identifier) {
+        // A recognized IANA key preserves future offset changes.
+        if let zone = namedTimeZone(of: datetime) {
             return zone
         }
 
+        return try fixedTimeZone(for: offset)
+    }
+
+    private static func fixedTimeZone(for offset: borrowing Object) throws -> TimeZone {
         let seconds = try offset(methodNamed: "total_seconds")().decode(as: Double.self)
         guard
             let seconds = Int(exactly: seconds),
@@ -172,6 +175,13 @@ public extension Foundation::TimeZone {
             throw Failure(.valueError, message: "Cannot represent this UTC offset.")
         }
         return zone
+    }
+
+    private static func namedTimeZone(of datetime: borrowing Object) -> TimeZone? {
+        let identifier = try? datetime.value(forAttribute: "tzinfo")
+            .value(forAttribute: "key")
+            .decode(as: String.self)
+        return identifier.flatMap(TimeZone.init(identifier:))
     }
 }
 #endif

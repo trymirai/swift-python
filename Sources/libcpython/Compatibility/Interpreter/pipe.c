@@ -2,7 +2,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int
@@ -26,32 +28,61 @@ CPython_NewPipe(int *reader, int *writer)
     return 0;
 }
 
-int
-CPython_WaitForCall(int reply_fd, int interruption_fd)
+#ifdef __linux__
+static void
+consume_sigpipe(const sigset_t *blocked)
 {
-    if (reply_fd < 0 || interruption_fd < 0) {
-        return EBADF;
-    }
-
-    struct pollfd descriptors[] = {
-        {.fd = reply_fd, .events = POLLIN},
-        {.fd = interruption_fd, .events = POLLIN},
-    };
-
-    PyThreadState *thread_state = PyEval_SaveThread();
-    int ready;
+    const struct timespec no_wait = {0};
+    int received;
     do {
-        ready = poll(descriptors, 2, -1);
-    } while (ready < 0 && errno == EINTR);
+        received = sigtimedwait(blocked, NULL, &no_wait);
+    } while (received < 0 && errno == EINTR);
+}
 
-    // Reattaching the interpreter can overwrite the polling error.
-    int poll_error = errno;
-    PyEval_RestoreThread(thread_state);
-
-    if (ready < 0) {
-        return poll_error;
+static ssize_t
+write_pipe(int fd, const void *data, size_t size, const sigset_t *blocked)
+{
+    sigset_t pending;
+    if (sigpending(&pending) < 0) {
+        return -1;
     }
 
-    int events = descriptors[0].revents | descriptors[1].revents;
-    return (events & POLLNVAL) != 0 ? EBADF : 0;
+    ssize_t written = write(fd, data, size);
+    int error = errno;
+
+    // Linux can signal even after a partial write. Preserve a signal that was already pending.
+    bool may_have_sigpipe = written < 0 ? error == EPIPE : (size_t)written < size;
+    if (may_have_sigpipe && sigismember(&pending, SIGPIPE) == 0) {
+        consume_sigpipe(blocked);
+    }
+    errno = error;
+    return written;
 }
+
+ssize_t
+CPython_WriteFileDescriptor(int fd, const void *data, size_t size)
+{
+    struct stat info;
+    if (fstat(fd, &info) < 0 || !S_ISFIFO(info.st_mode)) {
+        return write(fd, data, size);
+    }
+
+    // Limit the signal mask to this write on the calling thread.
+    sigset_t blocked, previous;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+
+    int error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+
+    ssize_t written = write_pipe(fd, data, size, &blocked);
+    error = errno;
+
+    (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    errno = error;
+    return written;
+}
+#endif

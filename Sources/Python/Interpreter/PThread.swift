@@ -3,62 +3,85 @@
 //
 
 internal import libcpython
+internal import SystemPackage
 
 // MARK: - PThread
 
-// Owns a detached subinterpreter. Create and destroy it on its executor.
+// Owns a detached thread state. Create and release it on its interpreter executor.
 @safe
 struct PThread: ~Copyable {
     private let pointer: UnsafeMutablePointer<PyThreadState>
+    private let isMain: Bool
 
     let storage: Interpreter.Storage
 
+    // All interpreters share the first initialization result, including failure.
+    private static let runtime = Swift::Result { try initializeRuntime() }
+
     init(
-        fileAccess: Interpreter.FileAccess? = nil,
         session: Session? = nil,
         scheduleRelease: @escaping @Sendable () -> Void = {},
     ) throws {
-        var pointer: UnsafeMutablePointer<PyThreadState>?
-        let status = unsafe CPython_NewThreadState(&pointer)
-        guard unsafe PyStatus_Exception(status) == 0, let pointer = unsafe pointer else {
-            throw unsafe Self.failure(status, default: "Unable to create a Python interpreter.")
-        }
+        try Self.runtime.get()
 
-        let storage: Interpreter.Storage
+        let isMain = session?.interpreter == .main
+        let pointer = unsafe try Self.newThreadState(isMain: isMain)
+
+        unsafe CPython_AttachThreadState(pointer)
         do {
-            let view = unsafe try Interpreter.View(state: pointer)
-            storage = unsafe Interpreter.Storage(
-                key: CPython_InterpreterKey(pointer),
-                view: view,
+            self.storage = try Interpreter.View.makeStorage(
                 session: session,
-                fileAccess: fileAccess,
                 schedule: scheduleRelease,
             )
         } catch {
-            unsafe CPython_EndThreadState(pointer)
+            CPython_EndThreadState()
             throw error
         }
+        CPython_DetachThreadState()
 
         unsafe self.pointer = pointer
-        self.storage = storage
+        self.isMain = isMain
     }
 
     deinit {
-        storage.withFileAccess {
-            unsafe CPython_AttachThreadState(pointer)
-            storage.close()
-            CPython_DetachThreadState()
-            unsafe CPython_EndThreadState(pointer)
+        if isMain {
+            closeEventLoop()
         }
-        storage.unregister()
+
+        unsafe CPython_AttachThreadState(pointer)
+        storage.close()
+        CPython_EndThreadState()
     }
 
-    static func initializeRuntime() throws {
+    private static func initializeRuntime() throws {
         let status = unsafe CPython_InitializeRuntime()
         if unsafe PyStatus_Exception(status) != 0 {
             throw unsafe failure(status, default: "Unable to initialize Python.")
         }
     }
+
+    @unsafe
+    private static func newThreadState(isMain: Bool) throws -> UnsafeMutablePointer<PyThreadState> {
+        var pointer: UnsafeMutablePointer<PyThreadState>?
+        let status = unsafe CPython_NewThreadState(&pointer, isMain)
+        guard unsafe PyStatus_Exception(status) == 0, let pointer = unsafe pointer else {
+            throw unsafe failure(status, default: "Unable to create a Python interpreter.")
+        }
+        return unsafe pointer
+    }
+
+    private borrowing func closeEventLoop() {
+        // The main interpreter survives session close, so its atexit handlers won't run yet.
+        try? withAttached { attachment in
+            let module = try Object.import(
+                module: "_swift_python_runtime.async_support",
+                in: attachment,
+            )
+            _ = try module(methodNamed: "close_loop")()
+        }
+    }
+
+    // MARK: Synchronous attachments
 
     borrowing func withAttached<Result: Sendable & ~Copyable>(
         _ body: (borrowing Attachment) throws -> Result,
@@ -67,7 +90,7 @@ struct PThread: ~Copyable {
     }
 
     borrowing func withAttached<Result: Sendable & ~Copyable>(
-        execution: Session.Control,
+        execution: Interpreter.Control,
         _ body: (borrowing Attachment) throws -> Result,
     ) throws -> Result {
         try withScope(execution: execution) { scope in
@@ -83,18 +106,14 @@ struct PThread: ~Copyable {
     }
 
     private borrowing func withScope<Result: ~Copyable>(
-        execution: Session.Control?,
+        execution: Interpreter.Control?,
         _ body: (Scope) throws -> Result,
     ) rethrows -> Result {
         precondition(unsafe PyThreadState_GetUnchecked() == nil)
         unsafe CPython_AttachThreadState(pointer)
         defer { CPython_DetachThreadState() }
 
-        return try Scope.run(storage: storage, execution: execution) { scope in
-            try storage.withFileAccess {
-                try body(scope)
-            }
-        }
+        return try Scope.run(storage: storage, execution: execution, body)
     }
 
     // CPython enters Swift callbacks with the originating state already attached.
@@ -122,11 +141,33 @@ struct PThread: ~Copyable {
     }
 }
 
+// MARK: PThread + Worker threads
+
+extension PThread {
+    // On success the entry point consumes the retained owner. On failure no thread runs.
+    @unsafe
+    static func start<Owner: AnyObject & Sendable>(
+        retaining owner: Owner,
+        entry: @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?,
+    ) throws {
+        let context = unsafe Unmanaged.passRetained(owner)
+        let status = unsafe CPython_StartThread(entry, context.toOpaque())
+        guard status == 0 else {
+            unsafe context.release()
+            throw Errno(rawValue: status)
+        }
+    }
+}
+
 // MARK: PThread.Attachment
 
 extension PThread {
     struct Attachment: ~Copyable, ~Escapable {
         let storage: Interpreter.Storage
+
+        var context: Context {
+            Context(storage: storage)
+        }
 
         @_lifetime(borrow storage)
         fileprivate init(_ storage: borrowing Interpreter.Storage) {

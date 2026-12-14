@@ -78,16 +78,7 @@ func bundledNativeModulesAreUsable() async throws {
         assert database.serialize()
 
     """
-    _ = try await Python::Runtime()
-    let thread = try Python::PThread()
-    try thread.withAttached { attachment in
-        try Python::Object.installImporter(in: attachment)
-        let builtins = try Python::Object.import(module: "builtins", in: attachment)
-        let run = try builtins.value(forAttribute: "exec")
-        let code = try Python::Object(encoding: source, in: attachment)
-        let namespace = try Python::Object(encoding: [String: String](), in: attachment)
-        _ = try run(code, namespace)
-    }
+    try await evaluateInFreshSession(source)
 }
 
 @Test
@@ -96,13 +87,34 @@ func interactiveSessions() async throws {
     let first = try await runtime.session(directory: "/tmp")
     let second = try await runtime.session()
 
+    try await checkConcurrentEvaluations(in: first, and: second)
+    try await checkInteractiveErrors(in: first)
+    try await expectStdout("40\n", from: "counter", in: first)
+
+    try await first.reset()
+    try await expectStdout("False\n", from: "'counter' in globals()", in: first)
+    try await expectStdout("7\n", from: "_", in: second)
+
+    await first.close()
+    await #expect(throws: Python::Failure.self) {
+        try await first.evaluate("1")
+    }
+    await second.close()
+}
+
+private func checkConcurrentEvaluations(
+    in first: Python::Session,
+    and second: Python::Session,
+) async throws {
     async let initial = first.evaluate(
         """
         import sys
         counter = 40
         assert sys.path[0] == "/tmp"
+
         def fail():
             raise ValueError("from an earlier block")
+
         print("diagnostic", file=sys.stderr)
         counter + 2
         """,
@@ -119,27 +131,16 @@ func interactiveSessions() async throws {
     #expect(firstExecution.end == .finished)
     #expect(firstExecution.output.stdout == "42\n")
     #expect(firstExecution.output.stderr == "diagnostic\n")
+
     #expect(secondExecution.end == .finished)
     #expect(secondExecution.output.stdout == "7\n")
-
-    try await checkInteractiveErrors(in: first)
-    #expect(try await first.evaluate("counter").output.stdout == "40\n")
-
-    try await first.reset()
-    #expect(try await first.evaluate("'counter' in globals()").output.stdout == "False\n")
-    #expect(try await second.evaluate("_").output.stdout == "7\n")
-
-    await first.close()
-    await #expect(throws: Python::Failure.self) {
-        try await first.evaluate("1")
-    }
-    await second.close()
 }
 
 private func checkInteractiveErrors(in session: Python::Session) async throws {
-    let error = try await #require(throws: Python::Failure.self) {
-        try await session.evaluate("print('before'); fail()", filename: "<failure>")
-    }
+    let error = try await session.requireFailure(
+        evaluating: "print('before'); fail()",
+        filename: "<failure>",
+    )
     #expect(error.output?.stdout == "before\n")
     #expect(error.output?.stderr == error.traceback)
     #expect(error.traceback?.contains("<failure>") == true)
@@ -168,10 +169,10 @@ func sourceInitialization() async throws {
     #expect(await session.startupOutput == nil)
     try await session.initialize()
     #expect(await session.startupOutput?.stdout == "initialized\n")
-    #expect(try await session.evaluate("counter += 2; counter").output.stdout == "42\n")
+    try await expectStdout("42\n", from: "counter += 2; counter", in: session)
 
     try await session.reset()
-    #expect(try await session.evaluate("counter").output.stdout == "40\n")
+    try await expectStdout("40\n", from: "counter", in: session)
     await session.close()
 
     let failed = try await runtime.session(.source("raise ValueError('initialization failed')"))
@@ -225,7 +226,12 @@ func cancellationInterruptsPythonAfterItReplacesItsTrace() async throws {
     }
 }
 
-// MARK: Test support
+// MARK: - Cancellation
+
+func nextSignal<Signal: Sendable>(from stream: AsyncStream<Signal>) async -> Signal? {
+    var iterator = stream.makeAsyncIterator()
+    return await iterator.next()
+}
 
 // The timer cancels the operation and the group waits for its cleanup and result.
 func withHostDeadline<Result: Sendable>(
@@ -252,7 +258,7 @@ func withHostDeadline<Result: Sendable>(
 
 // Synchronize cancellation with the blocking call so startup time does not affect the test.
 func runUntilInterrupted(
-    whenReady ready: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation),
+    whenReady ready: ExecutionPause.Signal,
     signals: Int = 1,
     delay: Duration? = nil,
     sourceLocation: SourceLocation = #_sourceLocation,
@@ -304,17 +310,7 @@ func runUntilInterrupted(
     }
 }
 
-extension Python::Session {
-    @discardableResult
-    nonisolated func requireFailure(
-        evaluating source: String,
-        sourceLocation: SourceLocation = #_sourceLocation,
-    ) async throws -> Python::Failure {
-        try await #require(throws: Python::Failure.self, sourceLocation: sourceLocation) {
-            try await evaluate(source)
-        }
-    }
-}
+// MARK: - Session fixtures
 
 func evaluateInFreshSession(
     _ source: String,
@@ -334,6 +330,18 @@ func withSession(
     try await test(session)
 }
 
+func expectStdout(
+    _ expected: String,
+    from source: String,
+    in session: Python::Session,
+    sourceLocation: SourceLocation = #_sourceLocation,
+) async throws {
+    let execution = try await session.evaluate(source)
+    #expect(execution.output.stdout == expected, sourceLocation: sourceLocation)
+}
+
+// MARK: - File fixtures
+
 func withTemporaryDirectory(
     prefix: FilePath? = nil,
     _ test: @Sendable (FilePath) async throws -> Void,
@@ -349,9 +357,35 @@ func readText(at path: FilePath) async throws -> String {
     try await String(contentsOf: path, maximumSizeAllowed: .unlimited)
 }
 
-func nextSignal(from stream: AsyncStream<Void>) async -> Void? {
-    var iterator = stream.makeAsyncIterator()
-    return await iterator.next()
+func expectFileType(
+    _ type: _NIOFileSystem::FileType?,
+    at path: FilePath,
+    sourceLocation: SourceLocation = #_sourceLocation,
+) async throws {
+    let info = try await FileSystem.shared.info(forFileAt: path)
+    #expect(info?.type == type, "Unexpected file type at \(path)", sourceLocation: sourceLocation)
+}
+
+// MARK: - Failure assertions
+
+extension Python::Session {
+    @discardableResult
+    nonisolated func requireFailure(
+        evaluating source: String,
+        filename: String? = nil,
+        reservation: Reservation? = nil,
+        redirecting redirects: [Stream: FilePath] = [:],
+        sourceLocation: SourceLocation = #_sourceLocation,
+    ) async throws -> Python::Failure {
+        try await #require(throws: Python::Failure.self, sourceLocation: sourceLocation) {
+            try await evaluate(
+                source,
+                filename: filename,
+                reservation: reservation,
+                redirecting: redirects,
+            )
+        }
+    }
 }
 
 @discardableResult

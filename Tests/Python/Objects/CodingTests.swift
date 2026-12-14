@@ -17,14 +17,14 @@ private struct CodingPoint: Python::Encodable, Python::Decodable, Sendable, Equa
         self.labels = labels
     }
 
-    func encode(to encoder: inout Python::Encoder) throws {
-        try encoder.encode(x, forKey: "x")
-        try encoder.encode(labels, forKey: "labels")
-    }
-
     init(from decoder: borrowing Python::Decoder) throws {
         x = try decoder.decode(Int.self, forKey: "x")
         labels = try decoder.decode([String].self, forKey: "labels")
+    }
+
+    func encode(to encoder: inout Python::Encoder) throws {
+        try encoder.encode(x, forKey: "x")
+        try encoder.encode(labels, forKey: "labels")
     }
 }
 
@@ -46,10 +46,11 @@ private struct CodingPacket: ~Copyable, Sendable, Python::Encodable, Python::Dec
     }
 }
 
+// MARK: - Value and container decoding
+
 @Test
 func typedRecordsAndOptionalsRoundTripThroughTheNamespace() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session()
+    let session = try await Python::Runtime().session()
     defer { await session.close() }
 
     let point = CodingPoint(x: 42, labels: ["hello", "Привет\0🐍"])
@@ -64,9 +65,9 @@ func typedRecordsAndOptionalsRoundTripThroughTheNamespace() async throws {
     #expect(try await session.get("nothing", as: Int?.self) == nil)
 
     try await session.enqueue { context in
-        let settings = try context.object("point")
-        try settings.set(43, forKey: "x")
-        let value: Int = try settings.value(forKey: "x").decode()
+        let record = try context.object("point")
+        try record.set(43, forKey: "x")
+        let value: Int = try record.value(forKey: "x").decode()
         #expect(value == 43)
 
         let array = try context.encode([1, 2])
@@ -79,8 +80,7 @@ func typedRecordsAndOptionalsRoundTripThroughTheNamespace() async throws {
 
 @Test
 func integersRoundTripAtTheirWidthAndRejectOverflow() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session()
+    let session = try await Python::Runtime().session()
     defer { await session.close() }
 
     try await session.set(UInt64.max, forKey: "maximum")
@@ -99,21 +99,84 @@ func integersRoundTripAtTheirWidthAndRejectOverflow() async throws {
     #expect(try await session.get("maximum", as: UInt64.self) == .max)
     #expect(try await session.get("wide_maximum", as: UInt128.self) == .max)
 
-    try await expectPythonFailure(.exception(.overflowError)) {
-        _ = try await session.get("maximum", as: Int8.self)
-    }
+    try await session.expectRejection("maximum", as: Int8.self, .overflowError)
 
     let wide = try await session.get("wide_subclass", as: UInt128.self)
     #expect(wide == (UInt128(1) << 127) + 42)
-    try await expectPythonFailure(.exception(.overflowError)) {
-        _ = try await session.get("wide_subclass", as: UInt64.self)
+    try await session.expectRejection("wide_subclass", as: UInt64.self, .overflowError)
+}
+
+@Test
+func indexedDecodingPreservesPythonLookupSemantics() async throws {
+    let session = try await Python::Runtime().session(.source("""
+    pair = (10, 20)
+    mapping = {0: 42}
+
+    class Alternate(list):
+        def __getitem__(self, key):
+            return 100 + key
+
+    subclass = Alternate()
+    """))
+    defer { await session.close() }
+
+    try await session.enqueue { py in
+        let pair = try py.object("pair")
+        let mapping = try py.object("mapping")
+        let subclass = try py.object("subclass")
+
+        #expect(try pair.value(at: -1).decode(as: Int.self) == 20)
+        #expect(try mapping.value(at: 0).decode(as: Int.self) == 42)
+        #expect(try subclass.value(at: 3).decode(as: Int.self) == 103)
     }
 }
 
 @Test
+func arrayDecodingChecksIntegerTypesAndBounds() async throws {
+    let session = try await Python::Runtime().session(.source("""
+    nested = [[1, 2], (3, 4)]
+    exact = (-1, 0, 42)
+
+    invalid = [True]
+    overflow = [256]
+    huge = [2**100]
+    """))
+    defer { await session.close() }
+
+    #expect(try await session.get("nested", as: [[Int]].self) == [[1, 2], [3, 4]])
+    #expect(try await session.get("exact", as: [Int].self) == [-1, 0, 42])
+
+    try await session.expectRejection("invalid", as: [Int].self, .typeError)
+    try await session.expectRejection("invalid", as: [UInt8].self, .typeError)
+    try await session.expectRejection("huge", as: [Int].self, .overflowError)
+    try await session.expectRejection("overflow", as: [UInt8].self, .overflowError)
+}
+
+@Test
+func valueDecodingAcceptsDeepTreesAndSharedChildrenButRejectsCycles() async throws {
+    let session = try await Python::Runtime().session()
+    defer { await session.close() }
+
+    _ = try await session.evaluate("""
+    root = 42
+    for _ in range(100):
+        root = [root]
+    shared = {"left": root, "right": root}
+
+    recursive = {}
+    recursive["self"] = recursive
+    """)
+
+    let value: Python::Value = try await session.get("shared")
+    try await session.set(value, forKey: "copy")
+    _ = try await session.evaluate("assert shared == copy")
+
+    try await session.expectRejection("recursive", as: Python::Value.self, .valueError)
+}
+
+@Test
 func moveOnlyValuesCanCrossTheSessionQueue() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session()
+    let session = try await Python::Runtime().session()
     defer { await session.close() }
 
     try await session.set(CodingPoint(x: 42, labels: []), forKey: "point")
@@ -129,6 +192,7 @@ func moveOnlyValuesCanCrossTheSessionQueue() async throws {
     try await session.set(CodingPacket(count: 42), forKey: "packet")
     let decoded = try await session.get("packet", as: CodingPacket.self)
     #expect(decoded.count == 42)
+
     let optionalPacket = try await session.get("packet", as: CodingPacket?.self)
     if let optionalPacket {
         #expect(optionalPacket.count == 42)
@@ -139,8 +203,7 @@ func moveOnlyValuesCanCrossTheSessionQueue() async throws {
 
 @Test
 func attributesSupportNULAndModuleNamesRejectIt() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session()
+    let session = try await Python::Runtime().session()
     defer { await session.close() }
 
     _ = try await session.evaluate(#"""
@@ -165,24 +228,57 @@ func attributesSupportNULAndModuleNamesRejectIt() async throws {
 }
 
 @Test
-func typedNamesFollowTheSessionLifecycle() async throws {
+func dictionaryKeyCollisionsThrow() async throws {
     let runtime = try await Python::Runtime()
-    let session = try await runtime.session()
+    let session = try await runtime.session(.source(#"data = {'\u00e9': None, 'e\u0301': 2}"#))
+    defer { await session.close() }
+
+    try await session.expectRejection("data", as: [String: Int?].self, .valueError)
+    try await session.expectRejection("data", as: Python::Value.self, .valueError)
+}
+
+// MARK: - RecoveringEncoding
+
+private struct RecoveringEncoding: Python::Encodable {
+    let tuple: Python::Reference
+
+    func encode(to encoder: inout Python::Encoder) throws {
+        try tuple.encode(to: &encoder)
+        try expectPythonFailure(.exception(.typeError)) {
+            try encoder.encode(12, at: 0)
+        }
+        try encoder.encode(42)
+    }
+}
+
+@Test
+func encoderCanRecoverFromAnInvalidContainerShape() async throws {
+    let runtime = try await Python::Runtime()
+    let session = try await runtime.session(.source("pair = (0, 1)"))
+    defer { await session.close() }
+
+    try await session.enqueue { context in
+        let tuple = try context.object("pair").decode(as: Python::Reference.self)
+        try context.set(RecoveringEncoding(tuple: tuple), forKey: "result")
+        #expect(try context.get("result", as: Int.self) == 42)
+    }
+}
+
+// MARK: - Names and reference lifetimes
+
+@Test
+func typedNamesFollowTheSessionLifecycle() async throws {
+    let session = try await Python::Runtime().session()
+    defer { await session.close() }
+
     try await session.set(1, forKey: "removed")
     try await session.set(2, forKey: "until_reset")
 
-    func expectMissing(_ name: String) async throws {
-        let error = try await #require(throws: Python::Failure.self) {
-            try await session.get(name, as: Int.self)
-        }
-        #expect(error.kind == .exception(.nameError), "Expected \(name) to be absent.")
-    }
-
     try await session.remove("removed")
-    try await expectMissing("removed")
+    try await session.expectRejection("removed", as: Int.self, .nameError)
 
     try await session.reset()
-    try await expectMissing("until_reset")
+    try await session.expectRejection("until_reset", as: Int.self, .nameError)
 
     await session.close()
     await #expect(throws: Python::Failure.self) {
@@ -219,12 +315,21 @@ func pythonReferencesAreInterpreterBound() async throws {
     let runtime = try await Python::Runtime()
     let session = try await runtime.session()
     let other = try await runtime.session()
+    defer {
+        await session.close()
+        await other.close()
+    }
+
     _ = try await session.evaluate("""
     import weakref
-    class Thing: pass
+
+    class Thing:
+        pass
+
     thing = Thing()
     weak = weakref.ref(thing)
     """)
+
     let weak = try await session.enqueue { context in
         let object = try context.object("thing")
         return try Python::WeakReference(object, in: context)
@@ -237,26 +342,33 @@ func pythonReferencesAreInterpreterBound() async throws {
         }
     }
 
-    do {
+    func checkStrongReference() async throws {
         let root = try await session.enqueue { context in
-            try context.object("thing").retain(in: context)
+            try context.object("thing").decode(as: Python::Reference.self)
         }
         try await session.set(root, forKey: "alias")
         _ = try await session.evaluate("assert thing is alias")
+
         try await session.remove("thing")
         try await session.remove("alias")
         #expect(try await isAlive())
-        await #expect(throws: (any Swift::Error).self) { try await other.set(root, forKey: "x") }
+
+        await #expect(throws: (any Swift::Error).self) {
+            try await other.set(root, forKey: "x")
+        }
     }
+
+    // Collection must run after the last strong Swift reference leaves scope.
+    try await checkStrongReference()
 
     _ = try await session.evaluate("import gc; gc.collect(); assert weak() is None")
     #expect(try await !isAlive())
 
-    let root: Python::Reference = try await session.get("weak")
+    let previous: Python::Reference = try await session.get("weak")
     try await session.reset()
-    await #expect(throws: (any Swift::Error).self) { try await session.set(root, forKey: "old") }
-    await session.close()
-    await other.close()
+    try await expectPythonFailure(.exception(.referenceError)) {
+        try await session.set(previous, forKey: "old")
+    }
 }
 
 @Test(.timeLimit(.minutes(1)))
@@ -274,133 +386,106 @@ func asynchronousContextOperationsUseSeparateQueueTurns() async throws {
         .source("import startup_probe; startup_probe.initialize()"),
         moduleDefinitions: [.init("startup_probe", functions: [initialize])],
     )
+    defer { await session.close() }
 
-    await Task.yield()
     try await session.set(42, forKey: "answer")
     let value: Int = try await session.get("answer")
     try await session.remove("answer")
     #expect(value == 42)
 
+    try await checkResetBetweenWrites(in: session, starts: starts)
+}
+
+private func checkResetBetweenWrites(
+    in session: Python::Session,
+    starts: borrowing Mutex<Int>,
+) async throws {
     let previous = try await session.enqueue { py in
-        try py.import(module: "builtins").value(forAttribute: "len").retain(in: py)
-    }
-    let (started, signal) = AsyncStream<Void>.makeStream()
-    let (resume, gate) = AsyncStream<Void>.makeStream()
-    let pending = Task {
-        defer { signal.finish() }
-        try await session.set(1, forKey: "old")
-        signal.finish()
-        for await _ in resume {}
-        try await session.set(2, forKey: "old")
-    }
-    defer {
-        gate.finish()
-        pending.cancel()
+        try py.import(module: "builtins")
+            .value(forAttribute: "len")
+            .decode(as: Python::Reference.self)
     }
 
-    for await _ in started {}
+    let pause = ExecutionPause()
+    let pending = try await pause.runUntilPaused {
+        try await session.set(1, forKey: "old")
+        await pause.suspend()
+        try await session.set(2, forKey: "old")
+    }
+    defer { pending.cancel() }
+
     let old: Int = try await session.get("old")
     #expect(old == 1)
+
     try await session.reset()
     try await expectPythonFailure(.exception(.referenceError)) {
         _ = try await session.call(previous, arguments: ["abc"], as: Int.self)
     }
     #expect(starts.withLock { $0 } == 1)
-    gate.finish()
+
+    pause.resume()
     try await pending.value
     #expect(try await session.get("old", as: Int.self) == 2)
     #expect(starts.withLock { $0 } == 2)
-    await session.close()
 }
 
-@Test
-func dictionaryKeyCollisionsThrow() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(.source(#"data = {'\u00e9': None, 'e\u0301': 2}"#))
-    defer { await session.close() }
-
-    try await expectPythonFailure(.exception(.valueError)) {
-        _ = try await session.get("data", as: [String: Int?].self)
-    }
-
-    try await expectPythonFailure(.exception(.valueError)) {
-        _ = try await session.get("data", as: Python::Value.self)
-    }
-}
-
-// MARK: - RecoveringEncoding
-
-private struct RecoveringEncoding: Python::Encodable {
-    let tuple: Python::Reference
-
-    func encode(to encoder: inout Python::Encoder) throws {
-        try tuple.encode(to: &encoder)
-        try expectPythonFailure(.exception(.typeError)) {
-            try encoder.encode(12, at: 0)
-        }
-        try encoder.encode(42)
-    }
-}
-
-@Test
-func encoderCanRecoverFromAnInvalidContainerShape() async throws {
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(.source("pair = (0, 1)"))
-    defer { await session.close() }
-
-    try await session.enqueue { context in
-        let tuple = try context.object("pair").retain(in: context)
-        try context.set(RecoveringEncoding(tuple: tuple), forKey: "result")
-        #expect(try context.get("result", as: Int.self) == 42)
-    }
-}
+// MARK: - Typed exports
 
 @Test
 func typedExportedFunctions() async throws {
-    let module = makeTypedModule()
-    let runtime = try await Python::Runtime()
-    let session = try await runtime.session(moduleDefinitions: [module])
+    let session = try await Python::Runtime().session(moduleDefinitions: [makeTypedModule()])
+    defer { await session.close() }
 
-    try await withSession(session) { session in
-        _ = try await session.evaluate("""
-        import typed
-        assert typed.next() == 1
-        assert typed.next() == 2
-        assert typed.next(value=40) == 40
-        assert await typed.point({'x': 41, 'labels': ['a']}) == {'x': 42, 'labels': ['a']}
-        typed.injected(42)
-        assert injected_value == 42
-        """)
-    }
+    _ = try await session.evaluate("""
+    import typed
+
+    assert typed.next() == 1
+    assert typed.next() == 2
+    assert typed.next(value=40) == 40
+    assert await typed.point({'x': 41, 'labels': ['a']}) == {'x': 42, 'labels': ['a']}
+
+    typed.injected(42)
+    assert injected_value == 42
+    """)
 }
 
 private func makeTypedModule() -> Python::Module {
+    Python::Module("typed", functions: [
+        makeNextFunction(),
+        makePointFunction(),
+        makeInjectedFunction(),
+    ])
+}
+
+private func makeNextFunction() -> Python::Module.Function {
     let defaults = Mutex(0)
-    let next = Python::Module.Function(
+
+    @Sendable
+    func nextDefault() -> Int {
+        defaults.withLock { value in
+            value += 1
+            return value
+        }
+    }
+
+    return Python::Module.Function(
         "next",
-        parameters: [
-            .init("value", as: Int.self, hasDefaultValue: true),
-        ],
+        parameters: [.init("value", as: Int.self, hasDefaultValue: true)],
         call: { arguments, _, encoder in
             try arguments.withArgument(
                 Int.self,
                 parameter: 0,
-                default: {
-                    defaults.withLock { value in
-                        value += 1
-                        return value
-                    }
-                },
+                default: nextDefault,
                 { value in try encoder.encode(value) },
             )
         },
     )
+}
 
-    let point = Python::Module.Function(
+private func makePointFunction() -> Python::Module.Function {
+    .init(
         "point",
-        parameters: [
-            .init("value", as: CodingPoint.self),
-        ],
+        parameters: [.init("value", as: CodingPoint.self)],
         start: { arguments, _ in
             let value = try arguments.get(0, as: CodingPoint.self)
             return Python::Module.Function.makeOperation {
@@ -409,8 +494,10 @@ private func makeTypedModule() -> Python::Module {
             }
         },
     )
+}
 
-    let injected = Python::Module.Function(
+private func makeInjectedFunction() -> Python::Module.Function {
+    .init(
         "injected",
         parameters: [
             .init("context", as: Python::Context.self),
@@ -422,6 +509,17 @@ private func makeTypedModule() -> Python::Module {
             try encoder.encodeNil()
         },
     )
+}
 
-    return Python::Module("typed", functions: [next, point, injected])
+private extension Python::Session {
+    nonisolated func expectRejection<Value: Python::Decodable & Sendable>(
+        _ key: String,
+        as type: Value.Type,
+        _ exception: Python::ExceptionName,
+        sourceLocation: SourceLocation = #_sourceLocation,
+    ) async throws {
+        try await expectPythonFailure(.exception(exception), sourceLocation: sourceLocation) {
+            _ = try await get(key, as: type)
+        }
+    }
 }

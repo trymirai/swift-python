@@ -22,6 +22,10 @@ struct ProjectFixture {
         .project(directory: project, module: Self.projectModule)
     }
 
+    var preparations: FilePath {
+        root.appending("shared")
+    }
+
     var cacheDirectory: FilePath {
         root.appending("cache")
     }
@@ -45,8 +49,7 @@ struct ProjectFixture {
             let builderRuntime = try await Python::Runtime(
                 cacheDirectory: root.appending("fixture-cache").string,
             )
-            let delegate = FileAccessDelegate { $0.path.starts(with: root) }
-            let builder = try await builderRuntime.session(delegate: delegate)
+            let builder = try await builderRuntime.session()
 
             // Keep fixture creation in its own interpreter while sessions consume the artifacts.
             try await withSession(builder) { builder in
@@ -61,16 +64,27 @@ struct ProjectFixture {
 
     func withProject(
         environmentDirectory: String? = nil,
-        delegate: (any Python::Session.Delegate)? = nil,
         _ test: (Python::Session) async throws -> Void,
     ) async throws {
         try await withSession(
             runtime.session(
                 projectStartup,
                 environmentDirectory: environmentDirectory ?? environment,
-                delegate: delegate,
             ),
             test,
+        )
+    }
+
+    func prepareResources(
+        using runtime: Python::Runtime? = nil,
+        packages: [Python::Runtime.PackageSource] = [],
+        update: Bool = false,
+    ) async throws -> Python::Runtime.ProjectResources {
+        try await (runtime ?? self.runtime).prepare(
+            project: project,
+            in: preparations.string,
+            packages: packages,
+            update: update,
         )
     }
 
@@ -82,6 +96,18 @@ struct ProjectFixture {
 
     func readManifest(at path: FilePath? = nil) async throws -> [UInt8] {
         try await [UInt8](contentsOf: path ?? manifest, maximumSizeAllowed: .unlimited)
+    }
+
+    func addPlatformWheels() async throws {
+        _ = try await builder.evaluate("""
+        from _swift_python_runtime.packages import installation_tools
+        installation_tools()
+        from packaging.tags import sys_tags
+
+        wheel("platformdep", "1.0", "VALUE = 'portable'")
+        wheel("platformdep", "1.0", "VALUE = 'native'", tag=str(next(sys_tags())))
+        wheel("platformdep", "2.0", "VALUE = 'incompatible'", tag="cp39-cp39-win32")
+        """)
     }
 
     func addConditionalDependency() async throws {
@@ -114,6 +140,8 @@ struct ProjectFixture {
         )
     }
 
+    // MARK: Project sources
+
     func enableAsyncProjectStartup() async throws {
         let source = FilePath(project).appending("\(Self.projectModule)/__init__.py")
         let prefix = "import asyncio\nawait asyncio.sleep(0)\n"
@@ -139,6 +167,7 @@ struct ProjectFixture {
         archived: Bool = false,
     ) async throws -> Python::Runtime.PackageSource {
         let path = root.appending(name + (archived ? ".zip" : "")).string
+
         try await builder.set(path, forKey: "source_path")
         try await builder.set(version, forKey: "source_version")
         try await builder.set(value, forKey: "source_value")
@@ -146,6 +175,12 @@ struct ProjectFixture {
             "write_base(Path(source_path), source_version, source_value)",
         )
         return archived ? .archive(path) : .directory(path)
+    }
+
+    // MARK: Fixture files
+
+    func writeRequirements(_ source: String) async throws {
+        try await write(source, to: "project/requirements.txt")
     }
 
     @discardableResult
@@ -181,6 +216,8 @@ struct ProjectFixture {
         }
         return unpacked
     }
+
+    // MARK: Runtime configuration
 
     private static func fileURL(
         for path: FilePath,
@@ -222,6 +259,10 @@ struct ProjectFixture {
         dependencies = "".join(f"Requires-Dist: {requirement}\n" for requirement in requires)
         return (headers + dependencies).encode()
 
+    def wheel_metadata(tag):
+        pure = str(tag.endswith("-any")).lower()
+        return f"Wheel-Version: 1.0\nRoot-Is-Purelib: {pure}\nTag: {tag}\n".encode()
+
     def write_record(files, metadata):
         records = io.StringIO()
         writer = csv.writer(records)
@@ -251,15 +292,13 @@ struct ProjectFixture {
             for member, data in files.items():
                 archive.writestr(member, data)
 
-    def wheel(name, version, source, requires=(), path=None, extra_files=None):
-        filename = f"{name}-{version}-py3-none-any.whl"
+    def wheel(name, version, source, requires=(), path=None, extra_files=None, tag="py3-none-any"):
+        filename = f"{name}-{version}-{tag}.whl"
         metadata = f"{name}-{version}.dist-info"
         files = {
             path or f"{name}/__init__.py": source.encode(),
             f"{metadata}/METADATA": distribution_metadata(name, version, requires),
-            f"{metadata}/WHEEL": (
-                b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-            ),
+            f"{metadata}/WHEEL": wheel_metadata(tag),
         }
         if extra_files:
             files.update(extra_files)
@@ -284,6 +323,12 @@ struct ProjectFixture {
         (package / "helpers.py").write_text('def plus(left, right):\n    return left + right\n')
         (package / "message.txt").write_text("embedded resource")
 
+    def write_directory(base, files):
+        for member, data in files.items():
+            file = base / member
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+
     def write_base(base, version, value, legacy=False):
         metadata = f"sharedbase-{version}.dist-info"
         files = {
@@ -296,12 +341,8 @@ struct ProjectFixture {
 
         if base.suffix == ".zip":
             write_zip(base, files)
-            return
-
-        for member, data in files.items():
-            file = base / member
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(data)
+        else:
+            write_directory(base, files)
 
     wheel("sampleleaf", "1.0", "VALUE = 1\n")
     wheel(

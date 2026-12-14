@@ -5,8 +5,7 @@
 // MARK: - Stubs.Renderer
 
 extension Stubs {
-    // AST parsing needs CPython, but never installs the selected modules or runs their source.
-    // The temporary interpreter is created and destroyed on its own executor thread.
+    // CPython needs the same stack space here as it does in a session.
     actor Renderer {
         private nonisolated let executor: Interpreter.Executor
 
@@ -18,15 +17,12 @@ extension Stubs {
             executor = try Interpreter.Executor()
         }
 
-        isolated deinit {
-            executor.finish()
-        }
+        deinit { executor.finish() }
 
         func render(_ modules: [Module]) throws -> [String: String] {
             try Task.checkCancellation()
-
+            let plan = try Module.Plan(modules)
             let interpreter = try PThread()
-            interpreter.storage.classRegistry = Interpreter.ClassRegistry(modules: modules)
 
             return try interpreter.withAttached { attachment in
                 try Object.installImporter(in: attachment)
@@ -35,7 +31,8 @@ extension Stubs {
                     in: attachment,
                 )
                 let generate = try module(methodNamed: "generate")
-                let metadata = try Object(encoding: Module.Plan(modules).metadata, in: attachment)
+
+                let metadata = try Object(encoding: plan.metadata, in: attachment)
                 return try generate(metadata).decode(as: [String: String].self)
             }
         }

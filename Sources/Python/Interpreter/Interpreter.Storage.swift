@@ -3,19 +3,14 @@
 //
 
 internal import libcpython
-import Synchronization
 
 // MARK: - Interpreter.Storage
 
 extension Interpreter {
     @safe
     final class Storage {
-        // Entries borrow PThread storage until interpreter destruction completes.
-        private static let registry: Mutex<[UInt: UInt]> = .init([:])
-
         let key: UInt
         let references: Reference.Store
-        let fileAccess: Interpreter.FileAccess?
         private var isClosed: Bool = false
 
         var namespace: Reference?
@@ -25,8 +20,8 @@ extension Interpreter {
         var defaultArgumentMarker: UInt = 0
         private var nextCallID: Int = 0
 
-        private weak var currentOperation: Session.Control?
-        // Borrowed from the active operation context under this interpreter's GIL.
+        // The outer attachment owns the marker. Reentrant callbacks borrow it under the GIL.
+        private weak var currentOperation: Interpreter.Control?
         private var operationMarker: UnsafeMutablePointer<PyObject>?
 
         private var borrowedBuffers: [BufferBorrow] = []
@@ -40,39 +35,28 @@ extension Interpreter {
             key: UInt,
             view: Interpreter.View,
             session: Session?,
-            fileAccess: Interpreter.FileAccess?,
             schedule: @escaping @Sendable () -> Void,
         ) {
             self.key = key
             self.references = Reference.Store(view: view, session: session, schedule: schedule)
-            self.fileAccess = fileAccess
-
-            let pointer = unsafe UInt(bitPattern: Unmanaged.passUnretained(self).toOpaque())
-            Self.registry.withLock { $0[key] = pointer }
         }
 
-        static func current() -> Interpreter.Storage? {
-            let key = CPython_InterpreterKey(nil)
-            return lookup(key)
-        }
+        // MARK: Attachment lookup
 
-        static func lookup(_ key: UInt) -> Interpreter.Storage? {
-            guard
-                key != 0,
-                let bits = registry.withLock({ $0[key] }),
-                let pointer = unsafe UnsafeRawPointer(bitPattern: bits)
+        private static var attachedScope: PThread.Scope? {
+            guard let scope = PThread.Scope.current, scope.storage.key == CPython_InterpreterKey()
             else {
                 return nil
             }
-            return unsafe Unmanaged<Interpreter.Storage>.fromOpaque(pointer).takeUnretainedValue()
+            return scope
+        }
+
+        static func current() -> Interpreter.Storage? {
+            attachedScope?.storage
         }
 
         static func requireCurrent() throws -> Interpreter.Storage {
-            guard let scope = PThread.Scope.current else {
-                throw Failure.closed
-            }
-            let storage = scope.storage
-            guard CPython_InterpreterKey(nil) == storage.key, !storage.isClosed else {
+            guard let scope = attachedScope, !scope.storage.isClosed else {
                 throw Failure.closed
             }
 
@@ -80,8 +64,8 @@ extension Interpreter {
             guard scope.matchesTask else {
                 throw Failure(.runtimeError, message: "Python is attached to another Swift task.")
             }
-            try storage.checkReentry()
-            return storage
+            try scope.storage.checkReentry()
+            return scope.storage
         }
 
         private func checkReentry() throws {
@@ -93,12 +77,14 @@ extension Interpreter {
             }
         }
 
-        var execution: Session.Control? {
+        // MARK: Operation and callback scopes
+
+        var execution: Interpreter.Control? {
             PThread.Scope.current?.execution
         }
 
         func withOperationContext<Result: ~Copyable>(
-            _ execution: Session.Control,
+            _ execution: Interpreter.Control,
             forCallback: Bool,
             _ body: () throws -> Result,
         ) throws -> Result {
@@ -121,22 +107,32 @@ extension Interpreter {
                     return try body()
                 }
 
-                currentOperation = execution
-                unsafe operationMarker = pointer.pointee.marker
-                defer {
-                    unsafe operationMarker = nil
-                    currentOperation = nil
-                }
-
-                return try body()
+                return unsafe try withActiveMarker(pointer.pointee.marker, for: execution, body)
             }
         }
 
-        func allocateCallID() -> Session.Control.CallID {
+        @unsafe
+        private func withActiveMarker<Result: ~Copyable>(
+            _ marker: UnsafeMutablePointer<PyObject>?,
+            for execution: Interpreter.Control,
+            _ body: () throws -> Result,
+        ) rethrows -> Result {
+            currentOperation = execution
+            unsafe operationMarker = marker
+            defer {
+                unsafe operationMarker = nil
+                currentOperation = nil
+            }
+            return try body()
+        }
+
+        func allocateCallID() -> Interpreter.Control.CallID {
             let id = nextCallID
             nextCallID += 1
             return .init(rawValue: id)
         }
+
+        // MARK: Wrapper lifetime
 
         func withConstructionScope<Result: ~Copyable>(
             _ body: () throws -> Result,
@@ -161,7 +157,11 @@ extension Interpreter {
             scope.constructedWrappers.append(reference)
         }
 
+        // MARK: Interpreter teardown
+
         func close() {
+            // All accesses have drained. Finalizers may release objects without an active scope.
+            assert(borrowedBuffers.isEmpty)
             isClosed = true
 
             classRegistry = nil
@@ -171,12 +171,10 @@ extension Interpreter {
             references.close()
             releasePendingReferences()
         }
-
-        func unregister() {
-            _ = Self.registry.withLock { $0.removeValue(forKey: key) }
-        }
     }
 }
+
+// MARK: Interpreter.Storage + Deferred releases
 
 extension Interpreter.Storage {
     @unsafe
@@ -217,7 +215,11 @@ extension Interpreter.Storage {
             unsafe Object.decrementReferences(values)
         }
     }
+}
 
+// MARK: Interpreter.Storage + Buffer borrows
+
+extension Interpreter.Storage {
     @unsafe
     func beginBufferBorrow(_ buffer: UnsafePointer<Py_buffer>, isMutable: Bool) throws -> UInt64 {
         guard Self.current() === self, !isClosed else {

@@ -12,16 +12,15 @@ extension Environment.Service {
         output: Runtime.Path,
         targetEnvironment: [String: String],
         configuration: Environment.Configuration,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws {
         let resolution = try await resolveBundleDependencies(
             for: project,
             targetEnvironment: targetEnvironment,
             configuration: configuration,
-            execution: execution,
+            interruption: interruption,
         )
 
-        let files = FileSystem.shared
         let destination = output.file
         let archive = Runtime.Paths.bundleStagingFile(
             for: destination,
@@ -29,46 +28,44 @@ extension Environment.Service {
         )
         defer { try? Environment.unlinkIfPresent(archive) }
 
-        try await files.withTemporaryDirectory(
+        try await FileSystem.shared.withTemporaryDirectory(
             prefix: configuration.paths.temporaryDirectory,
         ) { _, directory in
-            let paths = Runtime.Paths.Environment(directory: directory)
-            let sitePackages = paths.temporaryPackagesDirectory
-
-            try await Environment.stageFiles(resolution, into: sitePackages, execution: execution)
+            let sitePackages = try await Environment.stagePackages(
+                resolution,
+                in: directory,
+                interruption: interruption,
+            )
 
             if let module {
                 try await includeModule(
                     module,
                     project: project.file,
                     destination: sitePackages,
-                    execution: execution,
+                    interruption: interruption,
                 )
             }
 
-            try await files.createDirectory(
-                at: destination.removingLastComponent(),
-                withIntermediateDirectories: true,
-            )
-            _ = try await request(
-                .archive(directory: sitePackages.string, output: archive.string),
-                execution: execution,
+            try await archivePackages(
+                at: sitePackages,
+                to: archive,
+                interruption: interruption,
             )
         }
 
-        try await Self.publishBundle(archive, at: destination, execution: execution)
+        try await Self.publishBundle(archive, at: destination, interruption: interruption)
     }
 
     private nonisolated func resolveBundleDependencies(
         for project: Runtime.Path,
         targetEnvironment: [String: String],
         configuration: Environment.Configuration,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws -> Environment.Preparation.Resolution {
         let requirements = try await projectRequirements(
             at: project,
             target: targetEnvironment,
-            execution: execution,
+            interruption: interruption,
         )
 
         let preparation = try await request(
@@ -80,7 +77,7 @@ extension Environment.Service {
                 fingerprint: nil,
                 update: false,
             ),
-            execution: execution,
+            interruption: interruption,
         )
         guard case let .resolved(resolution) = preparation else {
             throw Failure("Expected package files for a new bundle.")
@@ -89,114 +86,37 @@ extension Environment.Service {
         return resolution
     }
 
+    private nonisolated func archivePackages(
+        at directory: FilePath,
+        to archive: FilePath,
+        interruption: Interruption,
+    ) async throws {
+        try await FileSystem.shared.createDirectory(
+            at: archive.removingLastComponent(),
+            withIntermediateDirectories: true,
+        )
+        _ = try await request(
+            .archive(directory: directory.string, output: archive.string),
+            interruption: interruption,
+        )
+    }
+
     private static func publishBundle(
         _ archive: FilePath,
         at destination: FilePath,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws {
         let matchesExisting: Bool
         do {
-            matchesExisting = try await Self.archiveMatches(archive, at: destination)
+            matchesExisting = try await archiveMatches(archive, at: destination)
         } catch is FileSystemError {
+            // Comparison only avoids rewriting identical output. Publication reports I/O errors.
             matchesExisting = false
         }
 
-        try execution.finishCheckingInterruption()
-
+        try interruption.seal()
         if !matchesExisting {
-            try Environment.replace(archive, with: destination)
-        }
-    }
-
-    private nonisolated func includeModule(
-        _ module: String,
-        project: FilePath,
-        destination: FilePath,
-        execution: Session.Control,
-    ) async throws {
-        let name = try await request(.moduleName(module), execution: execution)
-        let package = project.appending(name)
-        let filename = name + ".py"
-        let source = project.appending(filename)
-
-        let files = FileSystem.shared
-        if try await files.info(forFileAt: package)?.type == .directory {
-            try await Self.copyDirectory(
-                package,
-                to: destination.appending(name),
-                execution: execution,
-            )
-        } else if try await files.info(forFileAt: source) != nil {
-            try await Self.copyProjectFile(source, to: destination.appending(filename))
-        } else {
-            throw Failure(.moduleNotFoundError, message: name)
-        }
-    }
-
-    private static func copyDirectory(
-        _ source: FilePath,
-        to destination: FilePath,
-        execution: Session.Control,
-    ) async throws {
-        for entry in try await projectEntries(in: source) {
-            try execution.checkInterruption()
-            try await copyProjectEntry(entry, to: destination, execution: execution)
-        }
-    }
-
-    private static func copyProjectEntry(
-        _ entry: DirectoryEntry,
-        to destination: FilePath,
-        execution: Session.Control,
-    ) async throws {
-        let files = FileSystem.shared
-        let source = entry.path
-        guard let info = try await files.info(forFileAt: source) else {
-            throw Failure(.fileNotFoundError, message: source.string)
-        }
-
-        let name = entry.name.string
-        let target = destination.appending(entry.name)
-
-        if info.type == .directory {
-            // A directory link can escape the project tree or form a cycle.
-            let link = try await files.info(forFileAt: source, infoAboutSymbolicLink: true)
-            guard link?.type != .symlink else {
-                return
-            }
-            try await copyDirectory(source, to: target, execution: execution)
-        } else if !name.hasSuffix(".pyc") && !name.hasSuffix(".pyo") {
-            try await copyProjectFile(source, to: target)
-        }
-    }
-
-    private static func projectEntries(in directory: FilePath) async throws -> [DirectoryEntry] {
-        try await FileSystem.shared.withDirectoryHandle(atPath: directory) { handle in
-            var entries = [DirectoryEntry]()
-            for try await entry in handle.listContents() {
-                let name = entry.name.string
-                if !name.hasPrefix("."), name != "__pycache__" {
-                    entries.append(entry)
-                }
-            }
-            entries.sort { left, right in left.name.string < right.name.string }
-            return entries
-        }
-    }
-
-    private static func copyProjectFile(_ source: FilePath, to target: FilePath) async throws {
-        let files = FileSystem.shared
-        try await files.createDirectory(
-            at: target.removingLastComponent(),
-            withIntermediateDirectories: true,
-        )
-        do {
-            try await files.copyItem(at: Environment.resolvedPath(source), to: target)
-        } catch let error as FileSystemError where error.code == .fileAlreadyExists {
-            throw Failure(
-                .valueError,
-                message: "Project module collides with a dependency: \(target)",
-            )
+            try Environment.publishFile(archive, at: destination)
         }
     }
 
@@ -243,5 +163,103 @@ extension Environment.Service {
             offset += Int64(count)
         }
         return true
+    }
+}
+
+// MARK: Environment.Service + Project module files
+
+private extension Environment.Service {
+    nonisolated func includeModule(
+        _ module: String,
+        project: FilePath,
+        destination: FilePath,
+        interruption: Interruption,
+    ) async throws {
+        let name = try await request(.moduleName(module), interruption: interruption)
+        let files = FileSystem.shared
+
+        let package = project.appending(name)
+        if try await files.info(forFileAt: package)?.type == .directory {
+            try await Self.copyDirectory(
+                package,
+                to: destination.appending(name),
+                interruption: interruption,
+            )
+            return
+        }
+
+        let filename = name + ".py"
+        let source = project.appending(filename)
+        guard try await files.info(forFileAt: source) != nil else {
+            throw Failure(.moduleNotFoundError, message: name)
+        }
+        try await Self.copyProjectFile(source, to: destination.appending(filename))
+    }
+
+    private static func copyDirectory(
+        _ source: FilePath,
+        to destination: FilePath,
+        interruption: Interruption,
+    ) async throws {
+        for entry in try await projectEntries(in: source) {
+            try interruption.check()
+            try await copyProjectEntry(entry, to: destination, interruption: interruption)
+        }
+    }
+
+    private static func copyProjectEntry(
+        _ entry: DirectoryEntry,
+        to destination: FilePath,
+        interruption: Interruption,
+    ) async throws {
+        let files = FileSystem.shared
+        let source = entry.path
+        guard let info = try await files.info(forFileAt: source) else {
+            throw Failure(.fileNotFoundError, message: source.string)
+        }
+
+        let name = entry.name.string
+        let target = destination.appending(entry.name)
+
+        if info.type == .directory {
+            // A directory link can escape the project tree or form a cycle.
+            let link = try await files.info(forFileAt: source, infoAboutSymbolicLink: true)
+            guard link?.type != .symlink else {
+                return
+            }
+            try await copyDirectory(source, to: target, interruption: interruption)
+        } else if !name.hasSuffix(".pyc") && !name.hasSuffix(".pyo") {
+            try await copyProjectFile(source, to: target)
+        }
+    }
+
+    private static func projectEntries(in directory: FilePath) async throws -> [DirectoryEntry] {
+        try await FileSystem.shared.withDirectoryHandle(atPath: directory) { handle in
+            var entries = [DirectoryEntry]()
+            for try await entry in handle.listContents() {
+                let name = entry.name.string
+                if !name.hasPrefix("."), name != "__pycache__" {
+                    entries.append(entry)
+                }
+            }
+            entries.sort { left, right in left.name.string < right.name.string }
+            return entries
+        }
+    }
+
+    private static func copyProjectFile(_ source: FilePath, to target: FilePath) async throws {
+        let files = FileSystem.shared
+        try await files.createDirectory(
+            at: target.removingLastComponent(),
+            withIntermediateDirectories: true,
+        )
+        do {
+            try await files.copyItem(at: Environment.resolvedPath(source), to: target)
+        } catch let error as FileSystemError where error.code == .fileAlreadyExists {
+            throw Failure(
+                .valueError,
+                message: "Project module collides with a dependency: \(target)",
+            )
+        }
     }
 }

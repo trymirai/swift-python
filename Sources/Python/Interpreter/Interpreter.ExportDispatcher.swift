@@ -33,33 +33,41 @@ extension Interpreter.ExportDispatcher: Object.Callable {
         _ request: borrowing Object,
         in attachment: borrowing PThread.Attachment,
     ) throws -> Object {
-        let name = try request.tupleItem(at: 0).string()
-        guard let command = Command(rawValue: name) else {
-            throw Failure(.valueError, message: "Unknown Swift callback command.")
-        }
-
+        let command = try Command(request)
         let storage = attachment.storage
 
-        func callID() throws -> Session.Control.CallID {
-            .init(rawValue: try request.tupleItem(at: 1).decode())
-        }
-
-        switch command {
-        case .freeze:
+        func freezeType() throws {
             let type = try request.tupleItem(at: 1)
             try Object.check(
                 unsafe CPython_FreezeType(type.pointer),
                 "Unable to freeze a Python class.",
             )
-        case .registerType:
-            let key = try request.tupleItem(at: 1).string()
-            let type = try request.tupleItem(at: 2)
-            try storage.requireClassRegistry().register(type, forKey: key, in: storage)
-        case .registerWrapper:
+        }
+
+        func registerWrapper() throws {
             try storage.requireClassRegistry().registerWrapperFactory(
                 request.tupleItem(at: 1),
                 in: storage,
             )
+        }
+
+        func registerType() throws {
+            let key = try request.tupleItem(at: 1).string()
+            let type = try request.tupleItem(at: 2)
+            try storage.requireClassRegistry().register(type, forKey: key, in: storage)
+        }
+
+        func callID() throws -> Interpreter.Control.CallID {
+            .init(rawValue: try request.tupleItem(at: 1).decode())
+        }
+
+        switch command {
+        case .freeze:
+            try freezeType()
+        case .registerType:
+            try registerType()
+        case .registerWrapper:
+            try registerWrapper()
         case .bind:
             try storage.requireClassRegistry().bind(request.tupleItem(at: 1))
         case .call, .start:
@@ -89,19 +97,22 @@ extension Interpreter.ExportDispatcher: Object.Callable {
         let arguments = try request.tupleItem(at: 2)
 
         let (scope, execution) = try activeExecution()
+
         let invocation = Context.Invocation()
         let previous = exchange(&scope.invocation, with: invocation)
         defer { scope.invocation = previous }
 
+        // Only the asynchronous path transfers ownership of the invocation to a queued call.
         switch (command, try body(for: id)) {
         case let (.call, .synchronous(invoke)):
             defer { invocation.finish() }
             var encoder = Encoder(in: attachment)
-            try CurrentContext.withAttached { try invoke(arguments, &encoder) }
+            try CurrentContext.withoutExport { try invoke(arguments, &encoder) }
             return unsafe try Object(owned: encoder.take(), in: attachment)
+
         case let (.start, .asynchronous(prepare)):
             do {
-                let operation = try prepare(arguments)
+                let operation = try CurrentContext.withoutExport { try prepare(arguments) }
                 return try start(
                     operation,
                     during: invocation,
@@ -113,6 +124,7 @@ extension Interpreter.ExportDispatcher: Object.Callable {
                 invocation.finish()
                 throw error
             }
+
         default:
             throw Failure("Invalid Swift callback mode.")
         }
@@ -120,7 +132,7 @@ extension Interpreter.ExportDispatcher: Object.Callable {
 
     @_lifetime(borrow attachment)
     private func poll(
-        _ callback: Session.Control.ExportCall,
+        _ callback: Interpreter.Control.ExportCall,
         in attachment: borrowing PThread.Attachment,
     ) throws -> Object {
         guard let methods = try callback.poll() else {
@@ -130,7 +142,9 @@ extension Interpreter.ExportDispatcher: Object.Callable {
         do {
             return try makeRequests(for: methods, in: attachment)
         } catch {
-            methods.forEach { $0.cancel() }
+            for method in methods {
+                method.cancel()
+            }
             throw error
         }
     }
@@ -153,7 +167,7 @@ extension Interpreter.ExportDispatcher: Object.Callable {
         return list
     }
 
-    private func activeExecution() throws -> (scope: PThread.Scope, control: Session.Control) {
+    private func activeExecution() throws -> (scope: PThread.Scope, control: Interpreter.Control) {
         guard let scope = PThread.Scope.current, let execution = scope.execution else {
             throw Failure("Swift callbacks require an active Python execution.")
         }
@@ -165,32 +179,25 @@ extension Interpreter.ExportDispatcher: Object.Callable {
         _ operation: @escaping Module.Function.AsyncOperation,
         during invocation: Context.Invocation,
         scope: PThread.Scope,
-        execution: Session.Control,
+        execution: Interpreter.Control,
         in attachment: borrowing PThread.Attachment,
     ) throws -> Object {
         let storage = attachment.storage
-        let call = try Session.Control.ExportCall(
-            {
-                defer { invocation.finish() }
-                return try await operation()
-            },
-            context: Context(storage: storage),
+        let call = try Interpreter.Control.ExportCall(
+            operation,
+            context: attachment.context,
             executor: scope.executorForCallbacks(),
         )
         invocation.bind(call)
 
         let id = storage.allocateCallID()
-        try execution.submit(.export(call), id: id)
+        let ticket = try Object(
+            encoding: [Int(call.pipe.readDescriptor().rawValue), id.rawValue],
+            in: attachment,
+        )
 
-        do {
-            return try Object(
-                encoding: [Int(call.pipe.readDescriptor().rawValue), id.rawValue],
-                in: attachment,
-            )
-        } catch {
-            execution.cancelExport(id)
-            throw error
-        }
+        try execution.submit(call, id: id)
+        return ticket
     }
 }
 
@@ -209,5 +216,13 @@ private extension Interpreter.ExportDispatcher {
         case poll
         case take
         case cancel
+
+        init(_ request: borrowing Object) throws {
+            let name = try request.tupleItem(at: 0).string()
+            guard let command = Self(rawValue: name) else {
+                throw Failure(.valueError, message: "Unknown Swift callback command.")
+            }
+            self = command
+        }
     }
 }

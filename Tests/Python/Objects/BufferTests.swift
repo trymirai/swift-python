@@ -91,6 +91,35 @@ func exportedBufferArgumentsBorrowPythonStorage() async throws {
 }
 
 @Test
+func objectFinalizersWaitForTheBufferBorrowToEnd() async throws {
+    let session = try await Python::Runtime().session()
+    defer { await session.close() }
+
+    _ = try await session.evaluate("""
+    values = bytearray([0])
+    observed = []
+
+    class Watch:
+        def __del__(self):
+            observed.append(values[0])
+    """)
+
+    try await session.enqueue { context in
+        let buffer = try context.object("values")
+        var item: Python::Object? = try context.object("Watch")()
+
+        try buffer.withMutableSpan(as: UInt8.self) { bytes in
+            let isLive = item != nil
+            #expect(isLive)
+            item = nil
+            bytes[0] = 42
+        }
+    }
+
+    _ = try await session.evaluate("assert observed == [42], observed")
+}
+
+@Test
 func scopedSpansMutateAndReadPythonStorage() async throws {
     let runtime = try await Python::Runtime()
     let session = try await runtime.session()

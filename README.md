@@ -9,6 +9,11 @@ from Swift, or let Python import functions and classes written in Swift.
 
 [Installation](#installation) · [Calling Python](#calling-python-from-swift) · [Exporting Swift](#calling-swift-from-python) · [Interactive sessions](#interactive-sessions) · [Scripts and packages](#scripts-and-packages)
 
+> [!CAUTION]
+> Python runs in your app's process. Scripts and packages can access its files, read or
+> change its memory, and terminate the app. Run untrusted code in a separate process
+> and restrict that process's access to files, the network, and other resources.
+
 ## Quick start
 
 A `Runtime` creates sessions. Each session has its own interpreter and keeps its imports
@@ -30,6 +35,31 @@ middle = median(samples)
 let middle: Int = try await session.get("middle")
 print(middle) // 11
 ```
+
+### Choosing an interpreter
+
+By default, `runtime.session()` creates a subinterpreter with its own global interpreter
+lock (GIL). Sessions can run Python code in parallel. Call `session.reset()` to start
+with a fresh subinterpreter on the next call.
+
+> [!WARNING]
+> In a `.subinterpreter` session, importing a native extension can raise `ImportError`
+> even if its wheel installed successfully. The extension must support a separate GIL
+> for each interpreter.
+
+If a package needs CPython's main interpreter, pass `interpreter: .main`. To share
+its imports and variables across your app, pass the same session to each caller.
+
+```swift
+let main = try await runtime.session(interpreter: .main)
+defer { await main.close() }
+```
+
+> [!WARNING]
+> Each process can create one `.main` session. Calling `reset()` or requesting another
+> `.main` session throws, even with a different `Runtime`. Closing the session invalidates
+> its references and leaves the interpreter loaded. A startup failure also closes the
+> session. Start a new process to use `.main` again.
 
 ## Installation
 
@@ -60,7 +90,7 @@ let wrap: Python::Reference = try await session.enqueue { py in
     let textwrap = try py.import(module: "textwrap")
     let wrapperType = try textwrap.value(forAttribute: "TextWrapper")
     let wrapper = try wrapperType(keywords: [("width", 8)])
-    return try wrapper(methodNamed: "wrap").retain(in: py)
+    return try wrapper(methodNamed: "wrap").decode(as: Python::Reference.self)
 }
 
 let lines: [String] = try await session.call(wrap, arguments: ["red blue green"])
@@ -94,7 +124,7 @@ struct PosixPath {
     @PythonInit
     init(_ path: String, in context: Context) throws
 
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     var name: String
 
     @PythonFunction("with_suffix")
@@ -107,6 +137,9 @@ let filename = try await session.enqueue { py in
 }
 print(filename) // summary.md
 ```
+
+Imported properties are read-only by default. Use `@PythonProperty(access: .readWrite)`
+to write a Python property from Swift.
 
 An async initializer runs on the session's Python event loop. Instance methods use the
 same session, so `put` and `get` operate on one queue.
@@ -170,8 +203,8 @@ supplies it so Swift can call back into Python. To raise a Python `ValueError`, 
 `Python::Failure(.valueError, message: "empty image")`. [Callback examples](Tests/Python/Exports/CallbackAccessTests.swift)
 
 Use `@PythonExportedClass` for a Swift class with a Python initializer, properties, or
-methods. To hold an exported instance across calls, `Python::Managed` retains its Python
-wrapper. [Exported class example](Tests/Python/Exports/ClassTests.swift)
+methods. Use `@PythonProperty(access: .readOnly)` to hide a setter from Python.
+To hold an exported instance across calls, `Python::Managed` retains its Python wrapper. [Exported class example](Tests/Python/Exports/ClassTests.swift)
 
 Generate type hints with `try await Python::Stubs([ImageTools.self]).write(to: directory)`.
 The generator replaces the contents of that directory with `.pyi` files.
@@ -239,7 +272,7 @@ if __name__ == "__main__":
 ```
 
 `runtime.run` takes an absolute path, resolves dependencies, and passes arguments in
-`sys.argv`. Each run gets a fresh session that closes when the script finishes.
+`sys.argv`. Each run gets a fresh subinterpreter that closes when the script finishes.
 
 ```swift
 let project = "/path/to/project"
@@ -247,9 +280,9 @@ let run = try await runtime.run(script: "\(project)/preview.py", arguments: ["# 
 print(run.output.stdout, terminator: "") // <h1>Notes</h1>
 ```
 
-The installer accepts compatible pure-Python wheels from PyPI. Packages that import a
-native extension need that extension in the app build. Use `packageIndex` for a private
-index and `cacheDirectory` for a custom cache location.
+The installer selects wheels for the embedded Python version and platform. For packages
+with native extensions, see [Choosing an interpreter](#choosing-an-interpreter).
+Use `packageIndex` for a private index and `cacheDirectory` for a custom cache location.
 
 ### Project sessions
 
@@ -273,7 +306,7 @@ Preparation reuses compatible versions unless you pass `update: true`.
 
 - **Across app launches.** The default environment is temporary. An absolute `environmentDirectory` keeps local installations across launches. One session can use that directory at a time.
 - **Existing packages.** Pass a `site-packages` directory with its distribution metadata as a `.directory` source. Lookup order is local installations, session sources, then runtime sources. With no explicit session sources, a project discovers its own `site-packages` or compatible `.venv`.
-- **Package changes.** If `session.packages` returns `.requiresReset` for a change, call `session.reset()` and retry. Reset clears globals and invalidates references.
+- **Package changes.** If a change returns `.requiresReset`, call `session.reset()` and retry. Reset clears globals and invalidates references. For a `.main` session, restart the process instead.
 
 ### Offline bundles
 
@@ -294,19 +327,24 @@ print(page.output.stdout, terminator: "") // <h1>Offline</h1>
 
 Use `.embedded` with a SwiftPM `.embedInCode` resource. A custom ZIP must have the contents
 of `site-packages` at its root. For cross-platform bundles, `targetEnvironment` selects
-conditional dependencies using the destination's PEP 508 markers.
+conditional dependencies using the destination's PEP 508 markers. If the markers differ
+from the host's, the installer selects only portable wheels.
 
 ## Files and subprocesses
 
-`directory:`, `importPaths:`, and project and package roots grant read access. Relative
-paths resolve against the process working directory. A `Session.Delegate` can approve
-additional reads and writes through Python's file APIs. If a script has a delegate,
-the delegate also approves reading the script itself.
+`directory:` and `importPaths:` add module search paths. `run(script:)` also adds the
+script's parent directory. Relative file paths resolve against the process working
+directory. Both kinds of session share the host's file permissions and open descriptors.
 
-Enable `Runtime(options: [.subprocesses])` to use Python's `subprocess` on macOS,
-Mac Catalyst, and Linux. For a child with piped output, call `communicate()` in the
-evaluation that starts it. Child processes and native libraries such as SQLite use the
-app's operating-system permissions.
+On macOS, Mac Catalyst, and Linux, use `subprocess` to run another program. For a child
+with piped output, call `communicate()` in the evaluation that starts it. The session
+waits for `Popen` children started on the evaluation thread and stops them on interruption.
+The host manages children started from other threads or through other APIs.
+
+A successful `os.execv()` replaces the entire host process, including all sessions.
+Subinterpreters disable `os.fork()`. Avoid `os.fork()` in a `.main` session too.
+Sessions run on a dedicated thread, and selecting `.main` does not move execution
+to the app's main thread.
 
 ## License
 

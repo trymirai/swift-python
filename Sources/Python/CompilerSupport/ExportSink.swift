@@ -31,6 +31,7 @@ public protocol _ExportSink {
         name: String,
         documentation: String?,
         annotation: _ExportFunction.Annotation?,
+        isReadOnly: Bool,
         getter: @escaping @Sendable (Instance, borrowing Context, inout Encoder) throws -> Void,
         setter: (@Sendable (Instance, borrowing Decoder, borrowing Context) throws -> Void)?,
     )

@@ -2,7 +2,6 @@
 //  Created by Anton Spivak
 //
 
-internal import libcpython
 internal import SystemPackage
 
 // MARK: - Session.Stream
@@ -11,8 +10,9 @@ public extension Session {
     /// A source or standard stream file target for one execution.
     enum Stream: String, Hashable, Sendable {
         /// Saves recorded input to a new file instead of memory. The parent directory must exist.
-        /// Input retention removes evicted files; closing the session leaves retained files.
+        /// Eviction removes the file. Closing the session leaves retained files in place.
         case source
+
         case stdin
         case stdout
         case stderr
@@ -24,23 +24,21 @@ public extension Session {
 extension Session.Stream {
     // Active callbacks retain their streams until every Python access has finished.
     final class Descriptors: Sendable {
-        let numbers: [String: Int32]
+        private let files: [String: FileDescriptor]
 
-        private let files: [Session.Stream: FileDescriptor]
-
-        static func open(_ paths: [Session.Stream: Runtime.Path]) throws -> Descriptors {
-            try Descriptors(paths)
+        var numbers: [String: Int32] {
+            files.mapValues(\.rawValue)
         }
 
-        private init(_ paths: [Session.Stream: Runtime.Path]) throws {
-            var files = [Session.Stream: FileDescriptor]()
+        init(_ paths: [Session.Stream: Runtime.Path]) throws {
+            var files = [String: FileDescriptor]()
             do {
                 for stream in [Session.Stream.stdout, .stderr, .stdin] {
                     guard let path = paths[stream]?.file else {
                         continue
                     }
 
-                    files[stream] = try Self.open(stream, at: path)
+                    files[stream.rawValue] = try Self.open(stream, at: path)
                 }
             } catch {
                 Self.close(files)
@@ -48,20 +46,10 @@ extension Session.Stream {
             }
 
             self.files = files
-            self.numbers = Dictionary(uniqueKeysWithValues: files.lazy
-                .map { ($0.key.rawValue, $0.value.rawValue) })
         }
 
         deinit {
             Self.close(files)
-        }
-
-        static func bind(_ descriptors: Descriptors?) {
-            CPython_SetStreamDescriptors(
-                descriptors?.files[.stdin]?.rawValue ?? -1,
-                descriptors?.files[.stdout]?.rawValue ?? -1,
-                descriptors?.files[.stderr]?.rawValue ?? -1,
-            )
         }
 
         private static func open(
@@ -79,7 +67,7 @@ extension Session.Stream {
             )
         }
 
-        private static func close(_ files: [Session.Stream: FileDescriptor]) {
+        private static func close(_ files: [String: FileDescriptor]) {
             for descriptor in files.values {
                 try? descriptor.close()
             }

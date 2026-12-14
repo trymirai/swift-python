@@ -10,7 +10,7 @@ import weakref
 from contextlib import suppress
 from types import CodeType
 
-from .async_support import configure_restricted_loop, run
+from .async_support import configure_loop, run
 from .history import History
 from .imports import import_module, import_project, update_imports
 from .streams import capture
@@ -25,36 +25,46 @@ def _utf8_text(text: str) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _report_exception(exception: BaseException, stderr, control) -> _ExceptionDetail:
-    # Skip the catching frame. Compilation and startup imports stay there so their
-    # failures do not expose extra runtime helper frames.
-    name = type(exception).__name__
+def _format_traceback(exception: BaseException) -> str:
+    # Exceptions escaping a direct Swift call have no evaluation frame to skip.
+    return _utf8_text("".join(traceback.format_exception(exception)))
+
+
+def _write_exception(stderr, text: str) -> None:
+    try:
+        stderr.write(text)
+    except OSError, ValueError:
+        # A failed flush during cleanup could mask the original exception.
+        with suppress(OSError, ValueError):
+            stderr.close()
+
+
+def _exception_detail(exception: BaseException) -> _ExceptionDetail:
+    # Skip only the frame that caught the exception. Preserve frames from user code.
+    exception_type = type(exception)
+    name = exception_type.__name__
     report = traceback.TracebackException(
-        type(exception),
+        exception_type,
         exception,
         exception.__traceback__.tb_next,
     )
     text = _utf8_text("".join(report.format()))
-    message = _utf8_text(str(report))
-    detail = (name, message, text)
+    return name, _utf8_text(str(report)), text
 
-    if control("interrupted"):
-        return detail
 
-    try:
-        stderr.write(text)
-    except OSError, ValueError:
-        # Close here so a failed flush cannot mask the original exception during cleanup.
-        with suppress(OSError, ValueError):
-            stderr.close()
-    return detail
+def _report_exception(exception: BaseException, stderr, control) -> _ExceptionDetail:
+    name, message, text = _exception_detail(exception)
+    if not control("interrupted"):
+        _write_exception(stderr, text)
+    return name, message, text
 
 
 def _successful_script_exit(exception: BaseException) -> bool:
-    return isinstance(exception, SystemExit) and (
-        exception.code is None
-        or (isinstance(exception.code, int) and int.__index__(exception.code) == 0)
-    )
+    if not isinstance(exception, SystemExit):
+        return False
+
+    code = exception.code
+    return code is None or (isinstance(code, int) and int.__index__(code) == 0)
 
 
 def _configure_site(package_paths: list[str]) -> None:
@@ -89,16 +99,13 @@ class _SourceCache:
 
     def remember(self, code: CodeType, source: str, filename: str) -> None:
         entry = (len(source), None, source.splitlines(keepends=True), filename)
-
         live = 0
 
         def released(_) -> None:
             nonlocal live
             live -= 1
             if live == 0:
-                self._sources.pop(filename, None)
-                if linecache.cache.get(filename) is entry:
-                    linecache.cache.pop(filename, None)
+                self._forget(filename, entry)
 
         # A function defined by the block can outlive the outer code object.
         references = [weakref.ref(child, released) for child in _code_objects(code)]
@@ -107,19 +114,25 @@ class _SourceCache:
         self._sources[filename] = references
         linecache.cache[filename] = entry
 
+    def _forget(self, filename: str, entry: tuple) -> None:
+        self._sources.pop(filename, None)
+
+        # Another loader may have reused the filename while the block was alive.
+        if linecache.cache.get(filename) is entry:
+            linecache.cache.pop(filename, None)
+
 
 def configure(
     paths: list[str],
     package_paths: list[str],
     output_limit: int | None,
     read_inputs,
-    dns,
 ) -> None:
     global evaluate, initialize, run_script, current_namespace
 
-    update_imports((paths, []))
+    update_imports(paths, [])
     install_streams()
-    configure_restricted_loop(dns)
+    configure_loop()
     _configure_site(package_paths)
 
     execution = _Execution(output_limit, read_inputs)
@@ -134,9 +147,11 @@ class _Execution:
         namespace = sys.modules["__main__"].__dict__
         self.sources = _SourceCache()
         self.history = History(output_limit, read_inputs) if output_limit is not None else None
+
         self._bind_namespace(namespace)
 
     def _bind_namespace(self, namespace: dict) -> None:
+        # Later assignments must reach the globals used by functions in the startup module.
         self.namespace = namespace
         if self.history is not None:
             self.history.bind(namespace)
@@ -147,6 +162,7 @@ class _Execution:
     def initialize(self, request: dict, unused, control, streams: dict[str, int]) -> _Reply:
         def run_source(source: str, filename: str, module_namespace: dict) -> None:
             self._bind_namespace(module_namespace)
+
             code = compile(
                 source,
                 filename,
@@ -158,22 +174,19 @@ class _Execution:
 
         with capture(control, streams) as (stdout, stderr):
             failure = None
-
             try:
                 if "source" in request:
                     run_source(request["source"], "<startup>", self.namespace)
                 else:
+                    name = request["module"]
+                    # Import here so a failed lookup leaves no extra frame in the traceback.
                     if "project" in request:
                         module = import_project(
-                            request["project"],
-                            request["module"],
-                            request["import_paths"],
-                            run_source,
+                            request["project"], name, request["import_paths"], run_source
                         )
                     else:
-                        module = import_module(request["module"], run_source)
+                        module = import_module(name, run_source)
 
-                    # Functions and later assignments share the startup module's globals.
                     self._bind_namespace(module.__dict__)
             except BaseException as exception:
                 failure = _report_exception(exception, stderr, control)
@@ -187,7 +200,13 @@ class _Execution:
         control,
         streams: dict[str, int],
     ) -> _Reply:
-        return self.execute(request["source"], filename, control, streams, number=request["number"])
+        return self.execute(
+            request["source"],
+            filename,
+            control,
+            streams,
+            number=request["number"],
+        )
 
     def run_script(
         self,
@@ -204,6 +223,16 @@ class _Execution:
             arguments=request["arguments"],
         )
 
+    def _prepare_script(self, filename: str, arguments: list[str]) -> None:
+        self.namespace["__name__"] = "__main__"
+        self.namespace["__file__"] = filename
+        sys.argv = [filename, *arguments]
+
+    def _records_result(self, tree: ast.Module, number: int | None) -> bool:
+        if self.history is None or number is None:
+            return False
+        return bool(tree.body) and isinstance(tree.body[-1], ast.Expr)
+
     def execute(
         self,
         source: str,
@@ -214,48 +243,39 @@ class _Execution:
         number: int | None = None,
     ) -> _Reply:
         filename = self.sources.block_filename(filename)
+        interactive = arguments is None
+        mode = "single" if interactive else "exec"
+
+        recording = False
+        result = None
+
+        def display_hook(value):
+            nonlocal result
+            # Only remember a value after the user's hook displayed it.
+            previous_displayhook(value)
+            result = value
+
+        def owns_display_hook() -> bool:
+            # A block can replace or delete its hook. Leave that choice in place.
+            return recording and getattr(sys, "displayhook", None) is display_hook
 
         with capture(control, streams) as (stdout, stderr):
-            # Restore argv even if interactive code rebinds it.
             previous_argv = sys.argv
-
             failure = None
-            captured_result = None
-            display_hook = previous_displayhook = None
-
-            def owns_display_hook():
-                return (
-                    display_hook is not None and getattr(sys, "displayhook", None) is display_hook
-                )
 
             try:
-                if arguments is None:
+                if interactive:
                     tree = ast.parse(source, filename, "exec")
-                    if (
-                        self.history is not None
-                        and number is not None
-                        and tree.body
-                        and isinstance(tree.body[-1], ast.Expr)
-                    ):
+                    if self._records_result(tree, number):
                         previous_displayhook = sys.displayhook
-
-                        def display_hook(value):
-                            nonlocal captured_result
-                            previous_displayhook(value)
-                            captured_result = value
-
                         sys.displayhook = display_hook
-
+                        recording = True
                     compiled_source = ast.Interactive(body=tree.body)
-                    mode = "single"
                 else:
-                    self.namespace["__name__"] = "__main__"
-                    self.namespace["__file__"] = filename
-                    sys.argv = [filename, *arguments]
-
+                    self._prepare_script(filename, arguments)
                     compiled_source = source
-                    mode = "exec"
 
+                # Keep compile in the catching frame so syntax errors omit the bridge.
                 code = compile(
                     compiled_source,
                     filename,
@@ -266,14 +286,15 @@ class _Execution:
                 self.run_code(code, source, filename, control)
 
                 if owns_display_hook():
-                    self.history.remember(number, captured_result)
+                    self.history.remember(number, result)
             except BaseException as exception:
-                if arguments is None or not _successful_script_exit(exception):
+                if interactive or not _successful_script_exit(exception):
                     failure = _report_exception(exception, stderr, control)
             finally:
-                # Preserve a replacement installed by the block itself.
                 if owns_display_hook():
                     sys.displayhook = previous_displayhook
+
+                # Interactive code can also rebind argv.
                 sys.argv = previous_argv
 
             return stdout.result(), stderr.result(), failure

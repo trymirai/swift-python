@@ -19,15 +19,17 @@ internal import Musl
 final class Environment {
     private let directory: Runtime.Path?
     let projectDirectory: Runtime.Path?
+
     let requirements: [String]
+    private let sessionPackages: [Runtime.PackageSource.Resolved]
 
     private let packaging: Service.Lazy
-    private(set) var sessionPackages: [Runtime.PackageSource.Resolved]
-    private var sessionConfiguration: Configuration?
+    private var resolved: (service: Service, configuration: Configuration)?
 
-    private(set) var manifest: Manifest?
+    // Persistent environments hold a lease. Temporary ones own the directory itself.
     private var storage: Storage?
     private var temporary: FilePath?
+    private(set) var manifest: Manifest?
 
     var needsPreparation: Bool {
         if directory != nil || projectDirectory != nil {
@@ -36,18 +38,23 @@ final class Environment {
         return !requirements.isEmpty || !sessionPackages.isEmpty || !packaging.packages.isEmpty
     }
 
-    var packageDirectories: [Runtime.Path] {
-        sessionConfiguration?.packageDirectories ?? []
-    }
-
     var paths: Runtime.Paths.Environment? {
         if let storage {
             return storage.paths
         }
+
         return (directory?.file ?? temporary).map { Runtime.Paths.Environment(directory: $0) }
     }
 
-    var sitePackagesDirectory: FilePath? {
+    func packageSources() throws -> [Runtime.Path] {
+        var sources = resolved?.configuration.packageDirectories ?? []
+        if let local = sitePackagesDirectory {
+            sources.insert(try Runtime.Path(local), at: 0)
+        }
+        return sources
+    }
+
+    private var sitePackagesDirectory: FilePath? {
         guard manifest?.packages.isEmpty == false else {
             return nil
         }
@@ -55,9 +62,7 @@ final class Environment {
         if let storage {
             return storage.active.map { storage.paths.packagesDirectory(for: $0) }
         }
-        return temporary.map { directory in
-            Runtime.Paths.Environment(directory: directory).temporaryPackagesDirectory
-        }
+        return temporary.map { Runtime.Paths.Environment(directory: $0).temporaryPackagesDirectory }
     }
 
     init(
@@ -69,24 +74,34 @@ final class Environment {
     ) {
         self.directory = directory
         self.projectDirectory = projectDirectory
-        self.requirements = requirements
 
+        self.requirements = requirements
         self.sessionPackages = sessionPackages
+
         self.packaging = packaging
     }
 
     deinit {
-        try? storage?.lease.close()
+        Self.releaseLease(storage?.lease)
         if let temporary {
             _ = Self.startDiscarding(temporary)
         }
     }
 
-    func open() async throws -> (Service, Configuration) {
-        let (service, application) = try await packaging.open()
-        let configuration = try await resolveConfiguration(using: service, application: application)
+    // MARK: Session packages
 
-        if let root = directory?.file, storage == nil {
+    func open() async throws -> (Service, Configuration) {
+        if let resolved {
+            try Task.checkCancellation()
+            return resolved
+        }
+
+        let (service, configuration, _) = try await packaging.open(
+            project: projectDirectory,
+            packages: sessionPackages,
+        )
+
+        if let root = directory?.file {
             let (storage, manifest) = try await Self.openStorage(
                 at: root,
                 using: service,
@@ -96,6 +111,7 @@ final class Environment {
             self.storage = storage
         }
 
+        resolved = (service, configuration)
         return (service, configuration)
     }
 
@@ -110,41 +126,24 @@ final class Environment {
         return configuration.base.mapValues(\.version).merging(localVersions) { _, local in local }
     }
 
-    func close() async {
-        if let storage {
-            self.storage = nil
-            try? storage.lease.close()
-        }
+    // Transfer cleanup to the session so it can close Python before releasing the lease.
+    func takeCleanup() -> @Sendable () async -> Void {
+        let lease = storage?.lease
+        let directory = exchange(&temporary, with: nil)
+        storage = nil
+        resolved = nil
 
-        if let temporary {
-            self.temporary = nil
-            await Self.discard(temporary)
+        return {
+            Self.releaseLease(lease)
+            if let directory {
+                await Self.discard(directory)
+            }
         }
     }
 
-    private func resolveConfiguration(
-        using service: Service,
-        application: Configuration,
-    ) async throws -> Configuration {
-        if let sessionConfiguration {
-            return sessionConfiguration
-        }
-
-        if
-            sessionPackages.isEmpty,
-            let projectDirectory,
-            let source = try await service.projectPackageSource(at: projectDirectory)
-        {
-            sessionPackages = [source]
-        }
-
-        let configuration = if sessionPackages.isEmpty {
-            application
-        } else {
-            try await service.configuration(for: sessionPackages + packaging.packages)
-        }
-        sessionConfiguration = configuration
-        return configuration
+    func close() async {
+        let cleanup = takeCleanup()
+        await cleanup()
     }
 }
 
@@ -153,25 +152,32 @@ final class Environment {
 extension Environment {
     func save(
         _ next: Manifest,
-        replacingFiles resolution: Preparation.Resolution?,
+        replacing previous: Manifest,
+        resolution: Preparation.Resolution?,
         using service: Service,
         configuration: Configuration,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws {
+        guard next != previous else {
+            return
+        }
+
+        // A change to local requirements can leave all installed wheels intact.
+        let replacement = next.hasSameWheels(as: previous) ? nil : resolution
         if let storage {
             try await savePersistent(
                 next,
-                replacingFiles: resolution,
+                replacingFiles: replacement,
                 in: storage,
                 using: service,
-                execution: execution,
+                interruption: interruption,
             )
         } else {
             try await saveTemporary(
                 next,
-                replacingFiles: resolution,
+                replacingFiles: replacement,
                 configuration: configuration,
-                execution: execution,
+                interruption: interruption,
             )
         }
     }
@@ -181,34 +187,31 @@ extension Environment {
         replacingFiles resolution: Preparation.Resolution?,
         in storage: Storage,
         using service: Service,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws {
-        let previousSlot = storage.active
-        let nextSlot = storage.slot(for: next, replacingFiles: resolution != nil)
-        let publication = Publication(active: nextSlot, manifest: next)
+        let publication = storage.publication(for: next, replacingFiles: resolution != nil)
 
-        let hasSlot = nextSlot != nil || previousSlot != nil
-        let hasLocalRequirements = !next.local.isEmpty || manifest?.local.isEmpty == false
-        // Persist an empty manifest when removing the last local requirement.
-        guard hasSlot || hasLocalRequirements else {
-            try saveManifestInMemory(next, execution: execution)
+        guard storage.needsPublication(publication, replacing: manifest) else {
+            try saveManifestInMemory(next, interruption: interruption)
             return
         }
 
         let paths = storage.paths
-        let stagedPackages: FilePath? = if resolution != nil, let nextSlot {
-            paths.packagesDirectory(for: nextSlot)
-        } else {
-            nil
-        }
+        let previousSlot = storage.active
+        let nextSlot = publication.active
 
+        let stagedPackages = resolution == nil ? nil : nextSlot.map(paths.packagesDirectory(for:))
         let stagedManifest = paths.stagedManifestFile
         defer { try? Self.unlinkIfPresent(stagedManifest) }
 
         try await Self.discardOnFailure(stagedPackages) {
             if let stagedPackages, let resolution {
                 try await FileSystem.shared.removeItem(at: stagedPackages)
-                try await Self.stageFiles(resolution, into: stagedPackages, execution: execution)
+                try await Self.stageFiles(
+                    resolution,
+                    into: stagedPackages,
+                    interruption: interruption,
+                )
             }
 
             try await Self.publishManifest(
@@ -216,13 +219,14 @@ extension Environment {
                 stagingAt: stagedManifest,
                 to: paths.manifestFile,
                 using: service,
-                execution: execution,
+                interruption: interruption,
             )
         }
 
         self.manifest = next
         self.storage?.active = nextSlot
 
+        // Readers can still use the old slot until the new manifest is visible.
         if let previousSlot, previousSlot != nextSlot {
             await Self.discard(paths.packagesDirectory(for: previousSlot))
         }
@@ -232,10 +236,10 @@ extension Environment {
         _ next: Manifest,
         replacingFiles resolution: Preparation.Resolution?,
         configuration: Configuration,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws {
         guard let resolution else {
-            try saveManifestInMemory(next, execution: execution)
+            try saveManifestInMemory(next, interruption: interruption)
             return
         }
 
@@ -249,14 +253,9 @@ extension Environment {
 
         try await Self.discardOnFailure(staged) {
             if let staged {
-                let paths = Runtime.Paths.Environment(directory: staged)
-                try await Self.stageFiles(
-                    resolution,
-                    into: paths.temporaryPackagesDirectory,
-                    execution: execution,
-                )
+                try await Self.stagePackages(resolution, in: staged, interruption: interruption)
             }
-            try execution.finishCheckingInterruption()
+            try interruption.seal()
         }
 
         manifest = next
@@ -265,8 +264,8 @@ extension Environment {
         }
     }
 
-    private func saveManifestInMemory(_ next: Manifest, execution: Session.Control) throws {
-        try execution.finishCheckingInterruption()
+    private func saveManifestInMemory(_ next: Manifest, interruption: Interruption) throws {
+        try interruption.seal()
         manifest = next
     }
 }
@@ -279,7 +278,7 @@ extension Environment {
         return String(repeating: "0", count: 32 - value.utf8.count) + value
     }
 
-    static func replace(_ source: FilePath, with target: FilePath) throws {
+    static func publishFile(_ source: FilePath, at target: FilePath) throws {
         // Readers see either the previous file or its completed replacement.
         try unsafe source.withPlatformString { source in
             try unsafe target.withPlatformString { target in
@@ -322,11 +321,19 @@ private extension Environment {
 
         var active: Slot?
 
-        func slot(for manifest: Manifest, replacingFiles: Bool) -> Slot? {
-            guard replacingFiles else {
-                return active
+        // Persist an empty manifest too when removing the last slot or local requirement.
+        func needsPublication(_ next: Publication, replacing previous: Manifest?) -> Bool {
+            let hasSlot = active != nil || next.active != nil
+            return hasSlot || !next.manifest.local.isEmpty || previous?.local.isEmpty == false
+        }
+
+        func publication(for manifest: Manifest, replacingFiles: Bool) -> Publication {
+            let slot: Slot? = if replacingFiles {
+                manifest.packages.isEmpty ? nil : (active?.other ?? .a)
+            } else {
+                active
             }
-            return manifest.packages.isEmpty ? nil : (active?.other ?? .a)
+            return Publication(active: slot, manifest: manifest)
         }
     }
 }
@@ -342,27 +349,43 @@ extension Environment {
         try await createStorageDirectory(at: root)
 
         let paths = Runtime.Paths.Environment(directory: root)
-        var opened = Storage(paths: paths, lease: try acquireLease(at: paths.lockFile, for: root))
-
+        let lease = try acquireLease(at: paths.lockFile, for: root)
         do {
-            let claimed = try isClaimed(opened.lease)
+            let claimed = try isClaimed(lease)
             let publication = try await readPublication(
                 in: paths,
                 using: service,
                 expectedABI: expectedABI,
             )
-            opened.active = publication?.active
-            try await prepareSlots(in: opened, claimed: claimed)
+
+            let storage = Storage(paths: paths, lease: lease, active: publication?.active)
+            try await prepareSlots(in: storage, claimed: claimed)
 
             if !claimed {
                 // Claim the root only after confirming the reserved paths are available.
-                _ = try opened.lease.writeAll(toAbsoluteOffset: 0, [leaseMarker])
+                _ = try lease.writeAll(toAbsoluteOffset: 0, [leaseMarker])
             }
 
-            return (opened, publication?.manifest)
+            return (storage, publication?.manifest)
         } catch {
-            try? opened.lease.close()
+            releaseLease(lease)
             throw error
+        }
+    }
+
+    private static func prepareSlots(in storage: Storage, claimed: Bool) async throws {
+        let files = FileSystem.shared
+        let inactivePackages = Slot.allCases
+            .filter { $0 != storage.active }
+            .map { storage.paths.packagesDirectory(for: $0) }
+
+        // The lease marker allows cleanup of files left by a previous writer.
+        for path in inactivePackages + [storage.paths.stagedManifestFile] {
+            if claimed {
+                _ = try? await files.removeItem(at: path)
+            } else if try await files.info(forFileAt: path, infoAboutSymbolicLink: true) != nil {
+                throw invalid("Reserved package environment path is occupied: \(path)")
+            }
         }
     }
 
@@ -374,19 +397,23 @@ extension Environment {
             throw error
         }
     }
+}
 
+// MARK: Environment + Manifest I/O
+
+extension Environment {
     static func publishManifest(
         _ manifest: some Encodable & Sendable,
         stagingAt staged: FilePath,
         to target: FilePath,
         using service: Service,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws {
         try await writeManifest(manifest, to: staged, using: service)
 
         // Finish interruption checks before the rename makes the new state visible.
-        try execution.finishCheckingInterruption()
-        try replace(staged, with: target)
+        try interruption.seal()
+        try publishFile(staged, at: target)
     }
 
     private static func writeManifest(
@@ -461,22 +488,6 @@ extension Environment {
             throw invalid("The active package directory is missing or invalid")
         }
     }
-
-    private static func prepareSlots(in storage: Storage, claimed: Bool) async throws {
-        let files = FileSystem.shared
-        let inactivePackages = Slot.allCases
-            .filter { $0 != storage.active }
-            .map { storage.paths.packagesDirectory(for: $0) }
-
-        // The lease marker allows cleanup of files left by a previous writer.
-        for path in inactivePackages + [storage.paths.stagedManifestFile] {
-            if claimed {
-                _ = try? await files.removeItem(at: path)
-            } else if try await files.info(forFileAt: path, infoAboutSymbolicLink: true) != nil {
-                throw invalid("Reserved package environment path is occupied: \(path)")
-            }
-        }
-    }
 }
 
 // MARK: Environment + Staging cleanup
@@ -533,6 +544,7 @@ private extension Environment {
             options: [.create, .closeOnExec, .noFollow],
             permissions: .ownerReadWrite,
         )
+
         guard flock(descriptor.rawValue, LOCK_EX | LOCK_NB) == 0 else {
             let code = errno
             try? descriptor.close()
@@ -546,9 +558,20 @@ private extension Environment {
         }
         return descriptor
     }
+
+    static func releaseLease(_ lease: FileDescriptor?) {
+        guard let lease else {
+            return
+        }
+
+        // A concurrent process launch can briefly hold a duplicate until exec.
+        // End the lease now, even if this isn't the last descriptor to close.
+        while flock(lease.rawValue, LOCK_UN) != 0, errno == EINTR {}
+        try? lease.close()
+    }
 }
 
-// MARK: - Cache and file staging
+// MARK: Environment + Cache cleanup
 
 extension Environment {
     static func clearCache(at root: FilePath) async throws {
@@ -589,24 +612,37 @@ extension Environment {
             (0x30 ... 0x39).contains(byte) || (0x61 ... 0x66).contains(byte)
         }
     }
+}
 
-    static func stageFiles(
+// MARK: Environment + Wheel installation
+
+extension Environment {
+    @discardableResult
+    static func stagePackages(
+        _ resolution: Preparation.Resolution,
+        in root: FilePath,
+        interruption: Interruption,
+    ) async throws -> FilePath {
+        let directory = Runtime.Paths.Environment(directory: root).temporaryPackagesDirectory
+        try await stageFiles(resolution, into: directory, interruption: interruption)
+        return directory
+    }
+
+    private static func stageFiles(
         _ resolution: Preparation.Resolution,
         into directory: FilePath,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws {
         let files = FileSystem.shared
         try await files.createDirectory(at: directory, withIntermediateDirectories: true)
-
         var created = Set([directory])
 
         func stageMember(_ relative: FilePath, from origin: FilePath) async throws {
-            try execution.checkInterruption()
+            try interruption.check()
 
             let source = origin.pushing(relative)
             let target = directory.pushing(relative)
             let parent = target.removingLastComponent()
-
             if created.insert(parent).inserted {
                 try await files.createDirectory(at: parent, withIntermediateDirectories: true)
             }
@@ -614,6 +650,7 @@ extension Environment {
             try await linkOrCopyMember(source, to: target, relative: relative)
         }
 
+        // Stable order makes the first reported collision reproducible.
         let distributions = resolution.distributions.sorted { left, right in left.key < right.key }
         for (_, distribution) in distributions {
             let origin = distribution.directory.file
@@ -632,21 +669,23 @@ extension Environment {
             return
         }
 
+        func collision() -> Failure {
+            invalid("Package file collision: \(relative)")
+        }
+
         switch error {
+        case .fileExists:
+            throw collision()
         case .improperLink:
-            // A cache and its environment can live on different volumes.
+            // Hard links cannot cross volumes. Copy the file under the same collision policy.
             do {
                 try await FileSystem.shared.copyItem(at: source, to: target)
-                return
             } catch let error as FileSystemError where error.code == .fileAlreadyExists {
-                break
+                throw collision()
             }
-        case .fileExists:
-            break
         default:
             throw error
         }
-        throw invalid("Package file collision: \(relative)")
     }
 
     private static func hardLink(_ source: FilePath, to target: FilePath) -> Errno? {

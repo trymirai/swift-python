@@ -15,6 +15,8 @@ public extension Runtime {
             self.cacheDirectory = cacheDirectory.lexicallyNormalized()
         }
 
+        // MARK: Wheel cache
+
         public var wheelsDirectory: FilePath {
             cacheDirectory.appending("wheels")
         }
@@ -27,17 +29,15 @@ public extension Runtime {
             wheelDirectory(digest: digest).appending(filename)
         }
 
-        public func downloadFile(digest: String, identifier: String) -> FilePath {
-            wheelDirectory(digest: digest).appending(identifier + Self.downloadSuffix)
-        }
-
         public func wheelPackagesDirectory(digest: String) -> FilePath {
             wheelDirectory(digest: digest).appending(Self.sitePackagesName)
         }
 
-        public func wheelStagingDirectory(digest: String, identifier: String) -> FilePath {
+        package func wheelStagingDirectory(digest: String, identifier: String) -> FilePath {
             wheelDirectory(digest: digest).appending(Self.installationPrefix + identifier)
         }
+
+        // MARK: Shared environments
 
         public var environmentsDirectory: FilePath {
             cacheDirectory.appending("environments")
@@ -51,23 +51,28 @@ public extension Runtime {
             environmentDirectory(digest: digest).appending(Self.sitePackagesName)
         }
 
-        public func environmentStagingDirectory(identifier: String) -> FilePath {
+        package func environmentStagingDirectory(identifier: String) -> FilePath {
             environmentsDirectory.appending(Self.installationPrefix + identifier)
-        }
-
-        public var temporaryDirectory: FilePath {
-            cacheDirectory.appending("tmp")
-        }
-
-        public var temporaryDirectoryTemplate: FilePath {
-            temporaryDirectory.appending("XXXXXXXX")
         }
 
         public static func preparation(in directory: FilePath, fingerprint: String) -> Environment {
             Environment(directory: directory.appending(fingerprint))
         }
 
-        public static func bundleStagingFile(for output: FilePath, identifier: String) -> FilePath {
+        // MARK: Temporary files
+
+        public var temporaryDirectory: FilePath {
+            cacheDirectory.appending("tmp")
+        }
+
+        var temporaryDirectoryTemplate: FilePath {
+            temporaryDirectory.appending("XXXXXXXX")
+        }
+
+        static func bundleStagingFile(
+            for output: FilePath,
+            identifier: String,
+        ) -> FilePath {
             output.removingLastComponent().appending(".bundle-" + identifier)
         }
     }
@@ -81,6 +86,8 @@ extension Runtime.Paths {
     static func defaultPaths(in attachment: borrowing PThread.Attachment) throws -> Self {
         let tempfile = try Object.import(module: "tempfile", in: attachment)
         let temporary = try tempfile(methodNamed: "gettempdir")().string()
+
+        // Different CPython versions can share a temporary directory.
         let tag = try Object.import(module: "sys", in: attachment)
             .value(forAttribute: "implementation")
             .value(forAttribute: "cache_tag")

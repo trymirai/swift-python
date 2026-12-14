@@ -13,5 +13,7 @@ public struct Output: Sendable {
         case stderr
     }
 
+    typealias Handler = @Sendable (Stream, String) -> Void
+
     static let empty: Output = .init(stdout: "", stderr: "")
 }

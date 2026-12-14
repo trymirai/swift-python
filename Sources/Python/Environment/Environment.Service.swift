@@ -9,10 +9,10 @@ import Synchronization
 extension Environment {
     // The runtime shares this trusted installer interpreter across its sessions.
     actor Service {
-        private static let moduleName = "_swift_python_runtime.packaging"
+        private static let moduleName: String = "_swift_python_runtime.packaging"
 
         private nonisolated let executor: Interpreter.Executor
-        private nonisolated let preparations: Session.Operations = .init()
+        private nonisolated let preparations: SerialOperations = .init()
 
         private var pThread: PThread?
         private var configuration: Configuration?
@@ -48,6 +48,8 @@ extension Environment {
             return configuration
         }
 
+        // MARK: Package sources
+
         private static func configure(
             _ packages: [Runtime.PackageSource.Resolved],
             options: Options,
@@ -68,9 +70,8 @@ extension Environment {
         func configuration(
             for packages: [Runtime.PackageSource.Resolved],
         ) throws -> Environment.Configuration {
-            try withModule { module, attachment in
-                let describe = try module(methodNamed: "describe_sources")
-                return try Self.withEncodedSources(packages, in: attachment) { sources, reader in
+            try withFunction("describe_sources") { describe, attachment in
+                try Self.withEncodedSources(packages, in: attachment) { sources, reader in
                     try describe(sources, reader).decode(as: Environment.Configuration.self)
                 }
             }
@@ -89,12 +90,13 @@ extension Environment {
             return try body(sources, reader)
         }
 
+        // MARK: Project preparation
+
         func projectPackageSource(
             at project: Runtime.Path,
         ) throws -> Runtime.PackageSource.Resolved? {
-            let path = try withModule { module, _ in
-                try module(methodNamed: "project_package_source")(project.string)
-                    .decode(as: String?.self)
+            let path = try withFunction("project_package_source") { findSource, _ in
+                try findSource(project.string).decode(as: String?.self)
             }
             return try path.map { .directory(try Runtime.Path($0)) }
         }
@@ -102,44 +104,62 @@ extension Environment {
         nonisolated func projectRequirements(
             at project: Runtime.Path,
             target: [String: String] = [:],
-            execution: Session.Control,
+            interruption: Interruption,
         ) async throws -> [String] {
             let inputs = try await Request.readingProject(at: project, target: target)
-            return try await request(inputs, execution: execution)
+            return try await request(inputs, interruption: interruption)
         }
 
         // A shared preparation holds its reservation from manifest read through publication.
         nonisolated func withSharedPreparation<Result>(
-            _ prepare: (Session.Control) async throws -> Result,
+            _ prepare: (Interruption) async throws -> Result,
         ) async throws -> Result {
-            try await preparations.withReservation(.queued) {
-                try await Environment.withPackageOperation(prepare)
+            try await preparations.withReservation {
+                try await Interruption().run(prepare)
             }
         }
+
+        // MARK: Python requests
 
         // The caller keeps interruption active until the operation is ready to publish.
         func request<Reply: Decodable & Sendable>(
             _ request: Request<Reply>,
-            execution: Session.Control,
+            interruption: Interruption,
         ) throws -> Reply {
-            try execution.checkInterruption()
+            try interruption.check()
 
-            return try withModule { module, attachment in
-                let function = try module(methodNamed: request.function)
+            return try withFunction(request.function) { function, attachment in
                 let argument = try Object(encoding: request, in: attachment)
 
-                let result = unsafe try function.callInterruptibly(
-                    [argument.pointer],
-                    using: execution,
-                )
-                return try result.decode(as: Reply.self)
+                return try interruption.withEvaluation(in: attachment.storage.key) {
+                    let result = unsafe try function.callInterruptibly([argument.pointer])
+                    return try result.decode(as: Reply.self)
+                }
             }
         }
 
+        private func withFunction<Result: Sendable>(
+            _ name: String,
+            _ body: (borrowing Object, borrowing PThread.Attachment) throws -> Result,
+        ) throws -> Result {
+            switch pThread {
+            case let .some(pThread):
+                try pThread.withAttached { attachment in
+                    let module = try Object.import(module: Self.moduleName, in: attachment)
+                    let function = try module(methodNamed: name)
+                    return try body(function, attachment)
+                }
+            case .none:
+                throw Failure.closed
+            }
+        }
+
+        // MARK: Manifest coding
+
         func encodeManifest(_ manifest: some Encodable & Sendable) throws -> String {
-            try withModule { module, attachment in
-                let encode = try module(methodNamed: "encode_manifest")
-                return try encode(Object(encoding: manifest, in: attachment)).string()
+            try withFunction("encode_manifest") { encode, attachment in
+                let value = try Object(encoding: manifest, in: attachment)
+                return try encode(value).string()
             }
         }
 
@@ -147,24 +167,9 @@ extension Environment {
             _ bytes: [UInt8],
             as type: Result.Type,
         ) throws -> Result {
-            try withModule { module, attachment in
-                let decode = try module(methodNamed: "decode_manifest")
+            try withFunction("decode_manifest") { decode, attachment in
                 let data = try Object(bytes: bytes.span, in: attachment)
                 return try decode(data).decode(as: type)
-            }
-        }
-
-        private func withModule<Result: Sendable>(
-            _ body: (borrowing Object, borrowing PThread.Attachment) throws -> Result,
-        ) throws -> Result {
-            switch pThread {
-            case let .some(pThread):
-                return try pThread.withAttached { attachment in
-                    let module = try Object.import(module: Self.moduleName, in: attachment)
-                    return try body(module, attachment)
-                }
-            case .none:
-                throw Failure.closed
             }
         }
     }
@@ -175,7 +180,7 @@ extension Environment {
 extension Environment.Service {
     final class Lazy: Sendable {
         let packages: [Runtime.PackageSource.Resolved]
-        private let options: Options
+        let options: Options
 
         private let instance: Mutex<Environment.Service?> = .init(nil)
 
@@ -186,17 +191,55 @@ extension Environment.Service {
 
         func open() async throws -> (Environment.Service, Environment.Configuration) {
             try Task.checkCancellation()
-            let service = try instance.withLock { instance in
+            let service = try sharedService()
+            let configuration = try await service.open(packages: packages, options: options)
+            return (service, configuration)
+        }
+
+        func open(
+            project: Runtime.Path?,
+            packages: [Runtime.PackageSource.Resolved],
+        ) async throws -> (
+            service: Environment.Service,
+            configuration: Environment.Configuration,
+            sources: [Runtime.PackageSource.Resolved],
+        ) {
+            let (service, application) = try await open()
+            let sources = try await projectSources(packages, at: project, using: service)
+            guard !sources.isEmpty else {
+                return (service, application, [])
+            }
+
+            let configuration = try await service.configuration(for: sources + self.packages)
+            return (service, configuration, sources)
+        }
+
+        // Explicit session sources take precedence over discovery in the project.
+        private func projectSources(
+            _ packages: [Runtime.PackageSource.Resolved],
+            at project: Runtime.Path?,
+            using service: Environment.Service,
+        ) async throws -> [Runtime.PackageSource.Resolved] {
+            guard
+                packages.isEmpty,
+                let project,
+                let source = try await service.projectPackageSource(at: project)
+            else {
+                return packages
+            }
+            return [source]
+        }
+
+        private func sharedService() throws -> Environment.Service {
+            try instance.withLock { instance in
                 if let instance {
                     return instance
                 }
+
                 let service = try Environment.Service()
                 instance = service
                 return service
             }
-
-            let configuration = try await service.open(packages: packages, options: options)
-            return (service, configuration)
         }
     }
 }

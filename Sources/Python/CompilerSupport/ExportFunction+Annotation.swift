@@ -10,8 +10,8 @@ public extension _ExportFunction {
         let text: String
         let imports: [(module: String, name: String)]
 
+        // A class name is resolved only after the module plan has collected every binding.
         private let suffix: String
-        // Exported class names resolve when encoding, after their modules have been selected.
         private let classKey: String?
 
         // The Swift binder injects Context before calling the function.
@@ -69,6 +69,22 @@ public extension _ExportFunction {
             Self(T.RawValue.self)
         }
 
+        func resolved(in bindings: Module.Plan.ClassBindings) throws -> Self {
+            guard let classKey else {
+                return self
+            }
+
+            guard let binding = bindings[classKey] else {
+                throw Module.Catalog.unregisteredClass()
+            }
+            return .init(
+                text: text + "\(binding.module).\(binding.name)",
+                suffix: suffix,
+                imports: imports + [binding],
+            )
+        }
+
+        // Keep the suffix separate until the class name is known, as in list[Class | None].
         fileprivate func wrapped(prefix: String, suffix: String) -> Self {
             .init(
                 text: prefix + text,
@@ -107,16 +123,12 @@ public extension _ExportFunction {
 
 extension _ExportFunction.Annotation: Encodable {
     public func encode(to encoder: inout Encoder) throws {
-        var text = self.text
-        var imports = self.imports
-        if let classKey {
-            let storage = try Interpreter.Storage.requireCurrent()
-            guard let binding = storage.classRegistry?.binding(for: classKey) else {
-                throw Interpreter.ClassRegistry.unregistered()
-            }
-            text += "\(binding.module).\(binding.name)"
-            imports.append(binding)
+        // A client can also encode a standalone annotation outside a module plan.
+        if classKey != nil {
+            let registry = try Interpreter.Storage.requireCurrent().requireClassRegistry()
+            return try resolved(in: registry.classBindings).encode(to: &encoder)
         }
+
         try encoder.encode(text + suffix, at: 0)
         try encoder.encode(imports.map { [$0.module, $0.name] }, at: 1)
     }

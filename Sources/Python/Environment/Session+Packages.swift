@@ -11,7 +11,7 @@ public extension Session {
         public enum Change: Sendable, Equatable {
             case applied
 
-            /// Reset the interpreter and retry the change.
+            /// Reset the session and retry the change. For a `.main` session, restart the process.
             case requiresReset
         }
 
@@ -20,7 +20,7 @@ public extension Session {
         /// The selected version of each distribution visible to the session.
         public func installed(in context: Context? = nil) async throws -> [String: String] {
             try await session.withExecution(in: context) { session, _ in
-                try await session.environment?.installed() ?? [:]
+                try await session.requireEnvironment().installed()
             }
         }
 
@@ -58,14 +58,11 @@ public extension Session {
             _ change: Environment.Change,
             in context: Context?,
         ) async throws -> Change {
-            try await session.withExecution(in: context) { session, execution in
-                guard let environment = session.environment else {
-                    throw Failure.closed
-                }
-                return try await environment.apply(
+            try await session.withExecution(in: context) { session, interruption in
+                try await session.requireEnvironment().apply(
                     change,
                     canReplacePackages: session.canReplacePackages,
-                    execution: execution,
+                    interruption: interruption,
                 )
             }
         }

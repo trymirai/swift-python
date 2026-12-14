@@ -1,37 +1,47 @@
 --- a/SocketModule.c
 +++ b/SocketModule.c
-@@ -831,6 +831,10 @@
+@@ -1 +1,9 @@
++#ifdef __APPLE__
++// Import inet_aton before CPython's weak pragma so Clang modules see the declaration.
++#define __APPLE_USE_RFC_3542 1
++#include "pyconfig.h"
++#include <arpa/inet.h>
++#endif
++#include "interpreter.h"
++
+ /* Socket module */
+@@ -831,6 +839,10 @@
  static int
  internal_setblocking(PySocketSockObject *s, int block)
  {
 +    // The Python timeout remains logical; native waits stay interruptible.
-+    if (CPython_RestrictedFiles()) {
++    if (CPython_InSession()) {
 +        block = 0;
 +    }
      int result = -1;
  #ifdef MS_WINDOWS
      u_long arg;
-@@ -896,6 +900,10 @@
+@@ -896,6 +908,10 @@
      /* must be called with a thread state */
      _Py_AssertHoldsTstate();
  
-+    if (CPython_RestrictedFiles()) {
++    if (CPython_InSession()) {
 +        return CPython_WaitForSocket(get_sock_fd(s), writing, interval);
 +    }
 +
      /* Error condition is for output only */
      assert(!(connect && !writing));
  
-@@ -1015,7 +1023,7 @@
+@@ -1015,7 +1031,7 @@
      while (1) {
          /* For connect(), poll even for blocking socket. The connection
             runs asynchronously. */
 -        if (has_timeout || connect) {
-+        if (has_timeout || connect || (CPython_RestrictedFiles() && timeout < 0)) {
++        if (has_timeout || connect || (CPython_InSession() && timeout < 0)) {
              if (has_timeout) {
                  PyTime_t interval;
  
-@@ -1040,6 +1048,12 @@
+@@ -1040,6 +1056,12 @@
                  res = internal_select(s, writing, timeout, connect);
              }
  
@@ -44,32 +54,32 @@
              if (res == -1) {
                  if (err)
                      *err = GET_SOCK_ERROR;
-@@ -1102,7 +1116,7 @@
+@@ -1102,7 +1124,7 @@
              /* retry sock_func() */
          }
  
 -        if (s->sock_timeout > 0
-+        if ((s->sock_timeout > 0 || (CPython_RestrictedFiles() && s->sock_timeout < 0))
++        if ((s->sock_timeout > 0 || (CPython_InSession() && s->sock_timeout < 0))
              && (CHECK_ERRNO(EWOULDBLOCK) || CHECK_ERRNO(EAGAIN))) {
              /* False positive: sock_func() failed with EWOULDBLOCK or EAGAIN.
  
-@@ -1166,7 +1180,7 @@
+@@ -1166,7 +1188,7 @@
  #endif
      {
          s->sock_timeout = _Py_atomic_load_int64_relaxed(&state->defaulttimeout);
 -        if (s->sock_timeout >= 0) {
-+        if (s->sock_timeout >= 0 || CPython_RestrictedFiles()) {
++        if (s->sock_timeout >= 0 || CPython_InSession()) {
              if (internal_setblocking(s, 0) == -1) {
                  return -1;
              }
-@@ -3773,8 +3787,9 @@
+@@ -3773,8 +3795,9 @@
          wait_connect = (s->sock_timeout != 0 && IS_SELECTABLE(s));
      }
      else {
 -        wait_connect = (s->sock_timeout > 0 && err == SOCK_INPROGRESS_ERR
 -                        && IS_SELECTABLE(s));
 +        wait_connect = ((s->sock_timeout > 0 ||
-+                         (CPython_RestrictedFiles() && s->sock_timeout < 0)) &&
++                         (CPython_InSession() && s->sock_timeout < 0)) &&
 +                        err == SOCK_INPROGRESS_ERR && IS_SELECTABLE(s));
      }
  
@@ -102,7 +112,7 @@
      if (sock != NULL) {
          /* just in case the blocking state of the socket has been changed */
 -        int nonblocking = (sock->sock_timeout >= 0);
-+        int nonblocking = (sock->sock_timeout >= 0 || CPython_RestrictedFiles());
++        int nonblocking = (sock->sock_timeout >= 0 || CPython_InSession());
          BIO_set_nbio(SSL_get_rbio(obj->ssl), nonblocking);
          BIO_set_nbio(SSL_get_wbio(obj->ssl), nonblocking);
      }
@@ -111,7 +121,7 @@
       * to non-blocking mode (blocking is the default)
       */
 -    if (sock && sock->sock_timeout >= 0) {
-+    if (sock && (sock->sock_timeout >= 0 || CPython_RestrictedFiles())) {
++    if (sock && (sock->sock_timeout >= 0 || CPython_InSession())) {
          BIO_set_nbio(SSL_get_rbio(self->ssl), 1);
          BIO_set_nbio(SSL_get_wbio(self->ssl), 1);
      }
@@ -130,7 +140,7 @@
      if ((s == NULL) || (timeout == 0))
          return SOCKET_IS_NONBLOCKING;
 -    else if (timeout < 0) {
-+    else if (timeout < 0 && (!CPython_RestrictedFiles() || s->sock_timeout > 0)) {
++    else if (timeout < 0 && (!CPython_InSession() || s->sock_timeout > 0)) {
          if (s->sock_timeout > 0)
              return SOCKET_HAS_TIMED_OUT;
          else
@@ -139,7 +149,7 @@
      if (s->sock_fd == INVALID_SOCKET)
          return SOCKET_HAS_BEEN_CLOSED;
 +
-+    if (CPython_RestrictedFiles()) {
++    if (CPython_InSession()) {
 +        int result = CPython_WaitForSocket(s->sock_fd, writing, timeout);
 +        if (result < 0) {
 +            if (!PyErr_Occurred()) {

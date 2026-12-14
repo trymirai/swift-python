@@ -6,23 +6,21 @@ import Synchronization
 
 // MARK: - Session
 
-/// An interactive namespace with a private interpreter and local package environment.
+/// An interactive Python namespace with a local package environment.
 public actor Session {
-    private nonisolated let executor: Interpreter.Executor
-    private nonisolated let operations: Operations = .init()
-    private nonisolated let activeExecution: Mutex<Control?> = .init(nil)
+    public nonisolated let interpreter: Runtime.Interpreter
 
-    private let startup: Startup
-    private let modules: [Module]
-    private let allowsSubprocesses: Bool
     nonisolated let history: History.Store?
+    nonisolated let startup: Startup
+    nonisolated let modules: [Module]
+
+    nonisolated let operations: SerialOperations = .init()
+    private nonisolated let activeExecution: Mutex<Interruption?> = .init(nil)
+    private var generation: Interpreter.Generation?
 
     private let directory: Runtime.Path?
     private var importPaths: [Runtime.Path]
-    private(set) var environment: Environment?
-
-    private var state: State = .idle
-    private var delegate: (any Delegate)?
+    private var environment: Environment?
 
     /// The current persistent or temporary package environment, when one exists.
     public var paths: Runtime.Paths.Environment? {
@@ -30,327 +28,283 @@ public actor Session {
     }
 
     /// Output from startup. Reset clears it, and close preserves the last captured value.
-    public var startupOutput: Output? {
-        switch state {
-        case .idle:
-            nil
-        case let .ready(_, output):
-            output
-        case let .closed(output):
-            output
-        }
-    }
-
-    public nonisolated var unownedExecutor: UnownedSerialExecutor {
-        unsafe executor.asUnownedSerialExecutor()
-    }
+    public private(set) var startupOutput: Output?
 
     init(
-        executor: Interpreter.Executor,
+        interpreter: Runtime.Interpreter,
         directory: Runtime.Path?,
         importPaths: [Runtime.Path],
         modules: [Module],
-        startup: Startup = .source(""),
-        history: History.Store? = nil,
-        allowsSubprocesses: Bool = false,
-        environment: sending Environment? = nil,
-        delegate: (any Delegate)? = nil,
+        startup: Startup,
+        history: History.Store?,
+        environment: sending Environment,
     ) {
-        self.executor = executor
-
+        self.interpreter = interpreter
+        self.history = history
         self.startup = startup
         self.modules = modules
-        self.allowsSubprocesses = allowsSubprocesses
-        self.history = history
 
         self.directory = directory
         self.importPaths = importPaths
         self.environment = environment
-
-        self.delegate = delegate
     }
 
     isolated deinit {
-        state = .closed(nil)
-        environment = nil
-        executor.finish()
-    }
-
-    // MARK: Interpreter lifetime
-
-    func initializeRuntime() throws {
-        try PThread.initializeRuntime()
-    }
-
-    private var resolvedImportPaths: [String] {
-        var paths = [String]()
-        if let projectDirectory = environment?.projectDirectory {
-            paths.append(projectDirectory.string)
-        }
-        if let directory {
-            paths.append(directory.string)
-        }
-        paths.append(contentsOf: importPaths.lazy.map(\.string))
-        return paths
-    }
-
-    func openInterpreterIfNeeded(
-        execution: Control,
-        redirecting redirects: [Stream: Runtime.Path] = [:],
-    ) throws {
-        guard state.isIdle else {
+        guard let cleanup = environment?.takeCleanup() else {
             return
         }
-        try Task.checkCancellation()
 
-        let packages = try resolvedPackageSources()
-        let opened = try Interpreter(
-            execution: execution,
-            importPaths: resolvedImportPaths,
-            modules: modules,
-            packages: packages,
-            history: history,
-            scheduleRelease: { [weak self] in Task { await self?.releasePendingReferences() } },
-            session: self,
-            delegate: delegate,
-        )
-
-        let output = try opened.initialize(
-            startup,
-            importPaths: importPaths,
-            redirecting: redirects,
-            execution: execution,
-        )
-        state = .ready(consume opened, output)
+        let owner = generation
+        Task {
+            await owner?.close()
+            await cleanup()
+        }
     }
 
-    private func resolvedPackageSources() throws -> [Runtime.Path] {
+    // MARK: Package access
+
+    var canReplacePackages: Bool {
+        generation == nil && environment != nil
+    }
+
+    func requireEnvironment() throws -> Environment {
         guard let environment else {
-            return []
-        }
-
-        var packages = environment.packageDirectories
-        if let local = environment.sitePackagesDirectory {
-            packages.insert(try Runtime.Path(local), at: 0)
-        }
-
-        return packages
-    }
-
-    private func releasePendingReferences() {
-        withOpenInterpreter { $0.releasePendingReferences() }
-    }
-
-    func withInterpreter<Result: ~Copyable>(
-        execution: Control,
-        generation: Reference.Store? = nil,
-        _ body: (borrowing Interpreter) throws -> Result,
-    ) throws -> Result {
-        if generation == nil {
-            try openInterpreterIfNeeded(execution: execution)
-        }
-
-        switch state {
-        case let .ready(interpreter, _):
-            try generation?.requireSameGeneration(as: interpreter.references)
-            return try body(interpreter)
-        case .idle:
-            throw Reference.wrongInterpreter()
-        case .closed:
             throw Failure.closed
         }
-    }
-
-    func hasOpenPipes(in subprocesses: Control.Subprocesses) -> Bool {
-        withOpenInterpreter { interpreter in
-            guard let files = interpreter.pThread.storage.fileAccess else {
-                return false
-            }
-            return subprocesses.hasOpenPipes(in: files)
-        } ?? false
-    }
-
-    @discardableResult
-    private func withOpenInterpreter<Result: ~Copyable>(
-        _ body: (borrowing Interpreter) throws -> Result,
-    ) rethrows -> Result? {
-        // Match in place to borrow the move-only interpreter for the callback.
-        switch state {
-        case let .ready(interpreter, _):
-            try body(interpreter)
-        case .idle:
-            nil
-        case .closed:
-            nil
-        }
+        return environment
     }
 
     // MARK: Session controls
 
+    /// Includes startup and Swift callbacks. Operations waiting in the queue do not count.
     public nonisolated var isRunning: Bool {
         activeExecution.withLock { $0 != nil }
     }
 
-    /// Discards the interpreter and invalidates its references. Package changes can run before
-    /// the next execution starts a new interpreter.
-    /// Input history, numbering and reservations remain; output history is cleared.
+    /// Discards the interpreter, its references and output history. Recorded inputs,
+    /// numbering and outstanding reservations survive. You can change packages before
+    /// the next execution starts a fresh interpreter.
+    ///
+    /// Resetting a main session throws and leaves the session unchanged.
     public nonisolated func reset(in context: Context? = nil) async throws {
         try await withOperation(in: context) { session in
-            session.state = .idle
+            try Task.checkCancellation()
+            guard session.interpreter == .subinterpreter else {
+                throw Failure("The main Python interpreter cannot be reset. Start a new process.")
+            }
+
+            await session.closeInterpreter()
+            session.startupOutput = nil
         }
     }
 
-    var canReplacePackages: Bool {
-        state.isIdle
-    }
-
-    /// Replaces the host-supplied import roots and their read permissions.
-    /// Invalidated source modules are loaded again on their next import. Reset the
-    /// session to replace a loaded module whose loader does not support invalidation.
+    /// Replaces the search paths and reloads invalidated source modules on their next import.
+    /// If invalidation fails, the previous paths remain in use. Reset the session to replace
+    /// a loaded module whose loader does not support invalidation.
     public nonisolated func replaceImportPaths(
         _ paths: [String],
         invalidatingModules modules: [String] = [],
         in context: Context? = nil,
     ) async throws {
-        try await withOperation(in: context) { session in
-            let execution = try Control()
-            try await execution.run(on: session) { session in
-                try session.changeImportPaths(
-                    paths,
-                    invalidatingModules: modules,
-                    execution: execution,
-                )
-            }
+        try await withExecution(in: context) { session, interruption in
+            try await session.replaceImportPaths(paths, invalidating: modules, using: interruption)
         }
     }
 
-    private func changeImportPaths(
-        _ paths: [String],
-        invalidatingModules modules: [String],
-        execution: Control,
-    ) throws {
-        let replacement = try paths.map(Runtime.Path.init)
-        let previous = importPaths
-        importPaths = replacement
-
-        do {
-            try withOpenInterpreter { interpreter in
-                try interpreter.updateImports(
-                    paths: resolvedImportPaths,
-                    invalidatingModules: modules,
-                    execution: execution,
-                )
-            }
-        } catch {
-            // Native permissions update only after Python accepts the new search paths.
-            importPaths = previous
-            throw error
-        }
-    }
-
-    /// Finishes prior operations and releases the interpreter and environment lease.
-    /// Supply the callback's context to request closing after outstanding work finishes.
+    /// Finishes prior operations, invalidates references and releases the environment lease.
+    /// The main interpreter lives until process exit and cannot be claimed again.
+    /// From a callback, this schedules cleanup and returns so the callback can finish.
+    /// Closing the callback's own session also interrupts the current execution.
     public nonisolated func close(in context: Context? = nil) async {
+        let owner = CurrentContext.callbackOwner
+
         if let context {
             guard let origin = try? context.checkExecution() else {
                 return
             }
-            // The callback must return before the current operation can release its reservation.
             if context.belongs(to: self) {
-                origin.requestInterruption()
+                origin.interruption.request()
             }
-            Task.detached { await self.close() }
-            return
+        } else if owner === operations {
+            activeExecution.withLock { $0 }?.request()
         }
-        await operations.drain { await finishClose() }
+
+        // Waiting here from a callback would block the operation that owns the reservation.
+        await operations.drain(wait: context == nil && owner == nil) {
+            await self.finishClose()
+        }
+    }
+
+    private func closeInterpreter() async {
+        await generation?.close()
+        generation = nil
     }
 
     private func finishClose() async {
-        state = .closed(startupOutput)
+        await closeInterpreter()
         history?.close()
-        delegate = nil
 
         await environment?.close()
         environment = nil
     }
+}
 
-    // MARK: Serialized execution
+// MARK: Session + Interpreter lifetime
 
-    nonisolated func withExecution<Result: Sendable>(
-        in context: Context? = nil,
-        scope: (any Sendable)? = nil,
-        output: Control.OutputHandler? = nil,
-        onInterruption: Control.InterruptionHandler<Result>? = nil,
-        settling: Control.Settlement<Result>? = nil,
-        _ operation: @Sendable (isolated Session, Control) async throws -> Result,
+extension Session {
+    func withInterpreter<Result: Sendable>(
+        interruption: Interruption,
+        scope: any Sendable? = nil,
+        output: Output.Handler? = nil,
+        willPublish: Bool = false,
+        matching references: Reference.Store? = nil,
+        redirectingStartup redirects: [Stream: Runtime.Path] = [:],
+        _ operation: @Sendable (borrowing Interpreter, Interpreter.Control) throws -> Result,
     ) async throws -> Result {
-        try await withOperation(in: context) { session in
-            let execution = try Control(
-                scope: scope,
-                output: output,
-                allowsSubprocesses: session.allowsSubprocesses,
-            )
+        let generation = try generation(for: references)
 
-            session.activeExecution.withLock { $0 = execution }
-            defer { session.activeExecution.withLock { $0 = nil } }
+        // Failed startup can leave imports and native state in the main interpreter.
+        // Drain callbacks before releasing the environment and prevent a second startup.
+        defer {
+            if interpreter == .main, self.generation == nil {
+                await finishClose()
+            }
+        }
 
-            return try await execution.run(
-                on: session,
-                onInterruption: onInterruption,
-                settling: settling,
-            ) { session in
-                try await operation(session, execution)
+        return try await generation.run(
+            interruption: interruption,
+            owner: operations,
+            scope: scope,
+            output: output,
+            willPublish: willPublish,
+        ) { execution in
+            try await startIfNeeded(generation, redirecting: redirects, execution: execution)
+            return try await generation.withInterpreter(matching: references) { interpreter in
+                try operation(interpreter, execution)
             }
         }
     }
 
-    private nonisolated func withOperation<Result: Sendable>(
+    private func generation(for references: Reference.Store?) throws -> Interpreter.Generation {
+        if let generation {
+            return generation
+        }
+
+        // A stale reference must never start a new interpreter after reset.
+        guard references == nil else {
+            throw Reference.wrongInterpreter()
+        }
+        return try Interpreter.Generation()
+    }
+
+    private func startIfNeeded(
+        _ generation: Interpreter.Generation,
+        redirecting redirects: [Stream: Runtime.Path],
+        execution: Interpreter.Control,
+    ) async throws {
+        guard self.generation == nil else {
+            return
+        }
+
+        startupOutput = try await generation.initialize(
+            for: self,
+            importPaths: importPaths,
+            packages: requireEnvironment().packageSources(),
+            redirecting: redirects,
+            execution: execution,
+        )
+        self.generation = generation
+    }
+}
+
+// MARK: Session + Import paths
+
+extension Session {
+    private func replaceImportPaths(
+        _ paths: [String],
+        invalidating modules: [String],
+        using interruption: Interruption,
+    ) async throws {
+        let resolved = try paths.map(Runtime.Path.init)
+
+        if generation != nil {
+            let searchPaths = searchPaths(resolved)
+            try await withInterpreter(interruption: interruption) { interpreter, execution in
+                try interpreter.updateImports(
+                    paths: searchPaths,
+                    invalidatingModules: modules,
+                    execution: execution,
+                )
+            }
+        }
+
+        // Keep the old paths if Python rejects any of the requested invalidations.
+        importPaths = resolved
+    }
+
+    nonisolated func searchPaths(_ paths: [Runtime.Path]) -> [String] {
+        var resolved = [String]()
+        if let projectDirectory = startup.projectDirectory {
+            resolved.append(projectDirectory)
+        }
+        if let directory {
+            resolved.append(directory.string)
+        }
+        resolved.append(contentsOf: paths.lazy.map(\.string))
+        return resolved
+    }
+}
+
+// MARK: Session + Serialized execution
+
+extension Session {
+    nonisolated func withExecution<Result: Sendable>(
+        in context: Context? = nil,
+        _ operation: @Sendable (isolated Session, Interruption) async throws -> Result,
+    ) async throws -> Result {
+        try await withOperation(in: context) { session in
+            try await session.execute { try await operation(session, $0) }
+        }
+    }
+
+    func execute<Result: Sendable>(
+        onInterruption: ((Swift::Result<Result, any Swift.Error>) -> Result)? = nil,
+        _ operation: (Interruption) async throws -> Result,
+    ) async throws -> Result {
+        try Task.checkCancellation()
+
+        let interruption = Interruption()
+        activeExecution.withLock { $0 = interruption }
+        defer { activeExecution.withLock { $0 = nil } }
+
+        // The interpreter may block while a callback needs an available executor.
+        return try await withTaskExecutorPreference(
+            globalConcurrentExecutor,
+            isolation: self,
+        ) {
+            try await interruption.run(onInterruption: onInterruption, operation)
+        }
+    }
+
+    nonisolated func withOperation<Result: Sendable>(
         in context: Context? = nil,
         _ operation: @Sendable (isolated Session) async throws -> Result,
     ) async throws -> Result {
         try context?.checkExecution()
-        // A callback may enter another session only when it can take the reservation immediately.
-        let admission: Operations.Admission = context == nil ? .queued : .immediate
-        return try await operations.withReservation(admission) {
-            try await perform(operation)
+
+        return try await operations.withReservation(
+            canWait: context == nil && CurrentContext.callbackOwner == nil,
+        ) {
+            try await CurrentContext.withoutExport {
+                try await self.perform(operation)
+            }
         }
     }
 
     private func perform<Result: Sendable>(
         _ operation: @Sendable (isolated Session) async throws -> Result,
     ) async throws -> Result {
-        if state.isClosed {
-            throw Failure.closed
-        }
-        try Task.checkCancellation()
+        _ = try requireEnvironment()
         return try await operation(self)
-    }
-}
-
-// MARK: Session.State
-
-private extension Session {
-    enum State: ~Copyable {
-        case idle
-        case ready(Interpreter, Output)
-        case closed(Output?)
-
-        var isIdle: Bool {
-            switch self {
-            case .idle:
-                true
-            default:
-                false
-            }
-        }
-
-        var isClosed: Bool {
-            switch self {
-            case .closed:
-                true
-            default:
-                false
-            }
-        }
     }
 }

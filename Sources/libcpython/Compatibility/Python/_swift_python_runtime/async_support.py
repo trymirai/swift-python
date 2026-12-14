@@ -14,11 +14,28 @@ _exports = set()
 _in_scheduler = ContextVar("swift-python.in-scheduler", default=False)
 
 
+def configure_loop() -> None:
+    import asyncio
+
+    global _runner
+    _runner = asyncio.Runner()
+    atexit.register(_runner.close)
+
+
+def close_loop() -> None:
+    global _runner
+    if _runner is not None:
+        atexit.unregister(_runner.close)
+        _runner.close()
+        _runner = None
+
+
 def run(coroutine, control):
     """Drive one host operation on this interpreter's loop, using its current Python context."""
     loop = _runner.get_loop()
     operation = _Operation(loop, control)
-    previous = loop._swift_operation
+
+    previous = getattr(loop, "_swift_operation", None)
     loop._swift_operation = operation
 
     try:
@@ -36,9 +53,9 @@ class _Operation:
         self.control = control
         self.descriptor = control("descriptor")
 
-        self.cancelled = set()
         self.stopping = False
         self.joiner = None
+        self.cancelled = set()
 
     def run(self, coroutine, context):
         with _reader(self.loop, self.descriptor, self.stop):
@@ -55,9 +72,11 @@ class _Operation:
             pending.update(self.owned_tasks())
             pending.add(root)
 
-        if pending:
-            self.joiner = self.loop.create_task(_cancel_and_wait(pending, self))
-            self.loop.run_until_complete(self.joiner)
+        if not pending:
+            return
+
+        self.joiner = self.loop.create_task(_cancel_and_wait(pending, self))
+        self.loop.run_until_complete(self.joiner)
 
     def owned_tasks(self):
         import asyncio
@@ -91,12 +110,14 @@ class _Operation:
             # The interruption pipe wakes the selector without unwinding the scheduler.
             return False
 
+        # A busy task cannot reach the reader. Interrupt it only once, even if its finally awaits.
         task = asyncio.current_task(self.loop)
-        # A busy task cannot reach the reader. Deliver once, including if its finally awaits.
-        if task is not None:
-            if task in self.cancelled:
-                return False
-            self.cancelled.add(task)
+        if task is None:
+            return True
+        if task in self.cancelled:
+            return False
+
+        self.cancelled.add(task)
         return True
 
 
@@ -185,17 +206,17 @@ async def call_export(invoke, index: int, arguments: tuple):
             while True:
                 await _wait_for_pipe(descriptor)
                 requests = invoke("poll", ticket)
-                if requests is not None:
-                    _dispatch_imports(requests, tasks)
-                    continue
+                if requests is None:
+                    break
+                _dispatch_imports(requests, tasks)
 
-                if operation is not None and operation.control("interrupted"):
-                    # Both pipes can become readable together. Let the awaiting task deliver
-                    # cancellation before taking the reply.
-                    operation.stop()
-                    await operation.loop.create_future()
+            if operation is not None and operation.control("interrupted"):
+                # Both pipes can become readable together. Wait for cancellation
+                # from the parent task before consuming a completed reply.
+                operation.stop()
+                await operation.loop.create_future()
 
-                return invoke("take", ticket)
+            return invoke("take", ticket)
         finally:
             invoke("cancel", ticket)
             if tasks:
@@ -210,66 +231,10 @@ def _dispatch_imports(requests, tasks):
             task.cancel()
 
     for request in requests:
-        if request("pending"):
-            with _in_scheduler.set(False):
-                task = asyncio.create_task(_call_imported(request))
-            tasks[request] = task
-            task.add_done_callback(lambda _, request=request: tasks.pop(request, None))
+        if not request("pending"):
+            continue
 
-
-def resolve_address(arguments):
-    import socket
-
-    return _socket_result(socket.getaddrinfo, arguments)
-
-
-def resolve_name(arguments):
-    import socket
-
-    return _socket_result(socket.getnameinfo, arguments)
-
-
-def _socket_result(lookup, arguments):
-    try:
-        return lookup(*arguments)
-    except OSError as error:
-        # Pass the exception through Swift so the event loop can raise its original socket subtype.
-        return error
-
-
-def configure_restricted_loop(dns) -> None:
-    import asyncio
-    from selectors import DefaultSelector
-
-    async def resolve(reverse, arguments):
-        result = await call_export(dns, 0, (reverse, arguments))
-        if isinstance(result, OSError):
-            raise result
-        return result
-
-    class Loop(asyncio.SelectorEventLoop):
-        _swift_operation = None
-
-        def __init__(self):
-            super().__init__(selector=DefaultSelector())
-
-        async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
-            return await resolve(False, (host, port, family, type, proto, flags))
-
-        async def getnameinfo(self, sockaddr, flags=0):
-            return await resolve(True, (sockaddr, flags))
-
-        # Swift callbacks and interruption wake the interpreter thread through their own pipes.
-        def _make_self_pipe(self):
-            pass
-
-        def _close_self_pipe(self):
-            pass
-
-        def _write_to_self(self):
-            pass
-
-    asyncio.events.new_event_loop = asyncio.new_event_loop = Loop
-    global _runner
-    _runner = asyncio.Runner(loop_factory=Loop)
-    atexit.register(_runner.close)
+        with _in_scheduler.set(False):
+            task = asyncio.create_task(_call_imported(request))
+        tasks[request] = task
+        task.add_done_callback(lambda _, request=request: tasks.pop(request, None))

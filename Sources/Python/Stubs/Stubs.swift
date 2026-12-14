@@ -3,6 +3,7 @@
 //
 
 internal import _NIOFileSystem
+internal import libcpython
 internal import SystemPackage
 
 // MARK: - Stubs
@@ -20,9 +21,8 @@ public struct Stubs: Sendable {
 
     /// Replaces an absolute output directory with a tree of UTF-8 `.pyi` files.
     ///
-    /// Use a directory dedicated to generated stubs: its entire previous contents
-    /// are removed. Generation and validation finish before the directory is removed.
-    /// Dynamic Python source expressions whose type is unknown are described as `object`.
+    /// Use a dedicated directory. Publication replaces all existing contents at once.
+    /// Expressions whose type cannot be inferred from source appear as `object`.
     public func write(to directory: String) async throws {
         let destination = try Runtime.Path(directory).file.lexicallyNormalized()
         guard destination.lastComponent != nil else {
@@ -30,17 +30,47 @@ public struct Stubs: Sendable {
         }
 
         let definitions = try Module.Catalog.resolve(modules)
-        try await Runtime.initialize()
+        try Task.checkCancellation()
+
         let sources = try await Renderer().render(definitions)
         try Task.checkCancellation()
 
-        try await Self.write(sources, to: destination)
+        try await Self.publish(sources, to: destination)
+    }
+
+    private static func publish(
+        _ sources: [String: String],
+        to destination: FilePath,
+    ) async throws {
+        let files = FileSystem.shared
+        let parent = destination.removingLastComponent()
+        try await files.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        let staged = try await files.createTemporaryDirectory(
+            template: parent.appending(".swift-python-stubs-XXXXXXXX"),
+        )
+        // After a successful swap the staging path holds the previous directory.
+        defer { await Environment.discard(staged) }
+
+        try await write(sources, to: staged)
+        try Task.checkCancellation()
+
+        try replaceDirectory(at: destination, with: staged)
+    }
+
+    private static func replaceDirectory(at destination: FilePath, with staged: FilePath) throws {
+        let status = unsafe staged.withPlatformString { path in
+            unsafe destination.withPlatformString { target in
+                unsafe CPython_PublishDirectory(path, target)
+            }
+        }
+        guard status == 0 else {
+            throw Errno(rawValue: status)
+        }
     }
 
     private static func write(_ sources: [String: String], to destination: FilePath) async throws {
         let files = FileSystem.shared
-        _ = try await files.removeItem(at: destination)
-        try await files.createDirectory(at: destination, withIntermediateDirectories: true)
 
         let sorted = sources.sorted { left, right in left.key < right.key }
         for (name, source) in sorted {

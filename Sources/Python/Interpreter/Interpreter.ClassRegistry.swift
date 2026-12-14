@@ -7,7 +7,7 @@ internal import libcpython
 extension Interpreter.Storage {
     func requireClassRegistry() throws -> Interpreter.ClassRegistry {
         guard let classRegistry else {
-            throw Interpreter.ClassRegistry.unregistered()
+            throw Module.Catalog.unregisteredClass()
         }
         return classRegistry
     }
@@ -18,22 +18,16 @@ extension Interpreter.Storage {
 extension Interpreter {
     // All Python references in this registry belong to exactly one interpreter generation.
     final class ClassRegistry {
-        private let classBindings: [String: (module: String, name: String)]
+        let classBindings: Module.Plan.ClassBindings
 
         private var typesByKey: [String: Reference] = [:]
         private var keysByTypeAddress: [UInt: String] = [:]
+
         private var wrapperFactory: Reference?
         private var isInstalled: Bool = false
 
-        init(modules: [Module]) {
-            let bindings = modules.flatMap { module in
-                module.classes.map { ($0.key, (module: module.name, name: $0.name)) }
-            }
-            classBindings = Dictionary(uniqueKeysWithValues: bindings)
-        }
-
-        func binding(for classKey: String) -> (module: String, name: String)? {
-            classBindings[classKey]
+        init(plan: Module.Plan) {
+            classBindings = plan.classBindings
         }
 
         func classes() -> [Reference] {
@@ -73,6 +67,8 @@ extension Interpreter {
             isInstalled = true
         }
 
+        // MARK: Swift instances and Python wrappers
+
         @_lifetime(borrow owner)
         func wrapper<Owner: ~Copyable & ~Escapable>(
             for instance: any _PClass,
@@ -80,7 +76,7 @@ extension Interpreter {
         ) throws -> Object {
             let classKey = String(reflecting: Swift::type(of: instance))
             guard typesByKey[classKey] != nil else {
-                throw Self.unregistered()
+                throw Module.Catalog.unregisteredClass()
             }
 
             let storage = try Interpreter.Storage.requireCurrent()
@@ -131,10 +127,6 @@ extension Interpreter {
             try instance._pIdentity.bind(WeakReference(object, in: context))
         }
 
-        static func unregistered() -> Failure {
-            Module.Catalog.failure("The Swift class's module is not installed in this session.")
-        }
-
         @_lifetime(borrow context)
         private func constructWrapper(
             for instance: any _PClass,
@@ -143,7 +135,7 @@ extension Interpreter {
             in context: borrowing Context,
         ) throws -> Object {
             guard let wrapperFactory else {
-                throw Self.unregistered()
+                throw Module.Catalog.unregisteredClass()
             }
 
             try identity.beginWrapperConstruction()
@@ -178,21 +170,8 @@ extension Interpreter {
             of wrapper: UnsafeMutablePointer<PyObject>,
             in storage: Interpreter.Storage,
         ) throws -> any _PClass {
-            let type = unsafe try Object.take(PyObject_Type(wrapper), in: storage)
-            guard let key = keysByTypeAddress[unsafe UInt(bitPattern: type.pointer)] else {
-                throw Module.Catalog.failure("Expected a registered Swift object.")
-            }
-
-            let capsule = unsafe try Object.take(
-                PyObject_GetAttrString(wrapper, "_swift_peer"),
-                in: storage,
-            )
-            let pointer = unsafe try Object.require(
-                CPython_GetPeer(capsule.pointer),
-                "Invalid Swift object payload.",
-            )
-
-            let payload = unsafe Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+            let key = unsafe try registeredKey(of: wrapper, in: storage)
+            let payload = unsafe try peerPayload(of: wrapper, in: storage)
             guard
                 let instance = payload as? any _PClass,
                 String(reflecting: Swift::type(of: instance)) == key
@@ -202,6 +181,37 @@ extension Interpreter {
 
             try instance._pIdentity.claim(instance, in: storage)
             return instance
+        }
+
+        @unsafe
+        private func registeredKey(
+            of wrapper: UnsafeMutablePointer<PyObject>,
+            in storage: Interpreter.Storage,
+        ) throws -> String {
+            let type = unsafe try Object.take(PyObject_Type(wrapper), in: storage)
+            guard let key = keysByTypeAddress[unsafe UInt(bitPattern: type.pointer)] else {
+                throw Module.Catalog.failure("Expected a registered Swift object.")
+            }
+
+            return key
+        }
+
+        @unsafe
+        private func peerPayload(
+            of wrapper: UnsafeMutablePointer<PyObject>,
+            in storage: Interpreter.Storage,
+        ) throws -> AnyObject {
+            let capsule = unsafe try Object.take(
+                PyObject_GetAttrString(wrapper, "_swift_peer"),
+                in: storage,
+            )
+            let pointer = unsafe try Object.require(
+                CPython_GetPeer(capsule.pointer),
+                "Invalid Swift object payload.",
+            )
+
+            // The capsule owns the retained peer until we have a strong Swift reference.
+            return unsafe Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
         }
     }
 }

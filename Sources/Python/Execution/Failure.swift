@@ -14,6 +14,7 @@ import Foundation
 public struct Failure: Swift.Error, Sendable, CustomStringConvertible {
     public enum Kind: Sendable, Equatable {
         case exception(ExceptionName)
+        /// A callback attempted to enter a session that already has an active operation.
         case busy
         case closed
         case runtime
@@ -54,6 +55,10 @@ public struct Failure: Swift.Error, Sendable, CustomStringConvertible {
         self.traceback = traceback
 
         self.output = output
+    }
+
+    static func integerOverflow<T>(for type: T.Type) -> Self {
+        Failure(.overflowError, message: "Python integer does not fit \(type).")
     }
 
     static let closed: Self = .init(

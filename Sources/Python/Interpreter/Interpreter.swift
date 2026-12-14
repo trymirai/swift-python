@@ -12,26 +12,14 @@ struct Interpreter: ~Copyable {
 
     private let packagePaths: [String]
 
-    var references: Reference.Store {
-        pThread.storage.references
-    }
-
     init(
-        execution: Session.Control,
-        importPaths: [String],
-        modules: [Module],
-        packages: [Runtime.Path],
-        history: Session.History.Store?,
-        scheduleRelease: @escaping @Sendable () -> Void,
         session: Session,
-        delegate: (any Session.Delegate)?,
+        execution: Control,
+        importPaths: [String],
+        packages: [Runtime.Path],
+        scheduleRelease: @escaping @Sendable () -> Void,
     ) throws {
         let pThread = try PThread(
-            fileAccess: try FileAccess(
-                importPaths: importPaths,
-                packages: packages,
-                delegate: delegate,
-            ),
             session: session,
             scheduleRelease: scheduleRelease,
         )
@@ -42,19 +30,18 @@ struct Interpreter: ~Copyable {
                 "Unable to track Python operation contexts.",
             )
 
-            try Self.prepareImports(in: attachment)
-            let packagePaths = try Self.installPackages(packages, in: attachment)
+            try Object.installImporter(in: attachment)
 
+            let packagePaths = try Self.installPackages(packages, in: attachment)
             try Self.configureExecution(
                 importPaths: Self.searchPaths(importPaths, packages: packagePaths),
                 packagePaths: packagePaths,
-                history: history,
+                history: session.history,
                 in: attachment,
-                execution: execution,
             )
 
             try Self.cacheArrayType(in: attachment)
-            try Self.installExports(modules, in: attachment)
+            try Self.installExports(session.modules, in: attachment)
             return packagePaths
         }
 
@@ -65,36 +52,23 @@ struct Interpreter: ~Copyable {
     borrowing func updateImports(
         paths: [String],
         invalidatingModules modules: [String],
-        execution: Session.Control,
+        execution: Interpreter.Control,
     ) throws {
         try pThread.withAttached(execution: execution) { attachment in
             let module = try Object.import(module: "_swift_python_runtime.imports", in: attachment)
             let searchPaths = Self.searchPaths(paths, packages: packagePaths)
-            _ = try module(methodNamed: "update_imports")([searchPaths, modules])
+            _ = try module(methodNamed: "update_imports")(searchPaths, modules)
         }
-        pThread.storage.fileAccess?.replaceImportPaths(paths)
-    }
-
-    borrowing func releasePendingReferences() {
-        pThread.withAttached { _ in pThread.storage.releasePendingReferences() }
     }
 }
 
 private extension Interpreter {
     static func searchPaths(_ imports: [String], packages: [String]) -> [String] {
+        // Package roots appear once, after every explicit import root.
         let packagePaths = Set(packages)
         var paths = imports.filter { !packagePaths.contains($0) }
         paths.append(contentsOf: packages)
         return paths
-    }
-
-    static func prepareImports(in attachment: borrowing PThread.Attachment) throws {
-        let posix = try Object.import(module: "posix", in: attachment)
-        try Object.check(
-            unsafe CPython_RestrictPOSIXModule(posix.pointer),
-            "Unable to restrict the POSIX module.",
-        )
-        try Object.installImporter(in: attachment)
     }
 
     static func installPackages(
@@ -116,7 +90,6 @@ private extension Interpreter {
         packagePaths: [String],
         history: Session.History.Store?,
         in attachment: borrowing PThread.Attachment,
-        execution: Session.Control,
     ) throws {
         let module = try executionModule(in: attachment)
         let configure = try module(methodNamed: "configure")
@@ -130,11 +103,9 @@ private extension Interpreter {
         } else {
             try Object(encoding: Value.none, in: attachment)
         }
-        let dns = try Object.makeFunction(ExportDispatcher([.resolveHost]), in: attachment)
 
         _ = unsafe try configure.callInterruptibly(
-            [imports.pointer, packages.pointer, limit.pointer, reader.pointer, dns.pointer],
-            using: execution,
+            [imports.pointer, packages.pointer, limit.pointer, reader.pointer],
         )
     }
 
@@ -154,7 +125,8 @@ private extension Interpreter {
         }
 
         let storage = attachment.storage
-        let registry = ClassRegistry(modules: modules)
+        let plan = try Module.Plan(modules)
+        let registry = ClassRegistry(plan: plan)
         storage.classRegistry = registry
 
         let exports = try Object.import(module: "_swift_python_runtime.exports", in: attachment)
@@ -162,7 +134,6 @@ private extension Interpreter {
         storage.defaultArgumentMarker = unsafe UInt(bitPattern: marker.pointer)
 
         let install = try exports(methodNamed: "install")
-        let plan = Module.Plan(modules)
         let invoke = try Object.makeFunction(ExportDispatcher(plan.functions), in: attachment)
         let metadata = try Object(encoding: plan.metadata, in: attachment)
 

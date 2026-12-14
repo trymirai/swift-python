@@ -10,26 +10,25 @@ public import SystemPackage
 /// Access its synchronous properties and methods inside `Session.enqueue` or a Swift export.
 @PythonImportedClass(module: "pathlib", name: "Path")
 public struct Path {
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var name: String
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var stem: String
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var suffix: String
 
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var parent: Path
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var parts: [String]
 
-    /// Creates a path in the supplied context.
     @PythonInit
     public init(_ path: String, in context: Context) throws
 
     @PythonInit
     public init(_ path: String, in session: Session) async throws
 
-    /// Creates a path from a Unicode Swift system path.
+    /// Throws if the path cannot be represented as UTF-8.
     public init(_ path: FilePath, in context: Context) throws {
         guard let string = String(validating: path) else {
             throw Failure(.valueError, message: "Expected a UTF-8 file path.")
@@ -41,7 +40,6 @@ public struct Path {
     @PythonFunction("__fspath__")
     public func string() throws -> String
 
-    /// Converts the Python path to a Swift system path.
     public var filePath: FilePath {
         get throws {
             try FilePath(self)
@@ -79,7 +77,7 @@ public struct Path {
 // MARK: - FilePath
 
 public extension FilePath {
-    /// Copies a Python path into a Swift system path.
+    /// Rejects embedded NULs before constructing the system path.
     init(_ path: Python::Path) throws {
         let value = try path.string()
         guard !value.utf8.contains(0) else {

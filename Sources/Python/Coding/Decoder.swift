@@ -8,17 +8,14 @@ internal import libcpython
 @safe
 public struct Decoder: ~Copyable, ~Escapable {
     let pointer: UnsafeMutablePointer<PyObject>
-    let depth: Int
 
     @_lifetime(borrow owner)
     @unsafe
     init<Owner: ~Copyable & ~Escapable>(
         _ pointer: UnsafeMutablePointer<PyObject>,
-        depth: Int = 0,
         in owner: borrowing Owner,
     ) {
         unsafe self.pointer = pointer
-        self.depth = depth
     }
 
     @_lifetime(borrow self)
@@ -30,12 +27,11 @@ public struct Decoder: ~Copyable, ~Escapable {
     public borrowing func decode<T: Decodable & ~Copyable>(_ type: T.Type = T.self) throws -> T {
         _ = try Interpreter.Storage.requireCurrent()
 
-        guard depth < 64 else {
-            throw Failure(
-                .valueError,
-                message: "Python value nesting exceeds 64 levels.",
-            )
+        // Use the attached thread's native stack check, including for user decoders.
+        guard unsafe Py_EnterRecursiveCall(" while decoding a Swift value") == 0 else {
+            throw Object.failure("Recursive Python conversion.")
         }
+        defer { Py_LeaveRecursiveCall() }
 
         return try T(from: self)
     }
@@ -54,23 +50,21 @@ public struct Decoder: ~Copyable, ~Escapable {
     public borrowing func integer<T: FixedWidthInteger>(_ type: T.Type = T.self) throws -> T {
         try requireValueType(CPython_ValueInteger, expected: "int")
 
-        if T.bitWidth > 64 {
-            return try wideInteger(type)
-        }
-
         func exactInteger(_ value: some BinaryInteger) throws -> T {
             try Object.checkError("Python integer is out of range.")
 
             guard let result = T(exactly: value) else {
-                throw overflow(type)
+                throw Failure.integerOverflow(for: type)
             }
             return result
         }
 
+        if T.bitWidth > 64 {
+            return try wideInteger(type)
+        }
         if T.isSigned {
             return unsafe try exactInteger(PyLong_AsLongLong(pointer))
         }
-
         return unsafe try exactInteger(PyLong_AsUnsignedLongLong(pointer))
     }
 
@@ -80,7 +74,7 @@ public struct Decoder: ~Copyable, ~Escapable {
         let text = unsafe try Object.take(PyObject_Str(integer.pointer), in: self)
 
         guard let value = T(try text.string(), radix: 10) else {
-            throw overflow(type)
+            throw Failure.integerOverflow(for: type)
         }
         return value
     }
@@ -94,6 +88,7 @@ public struct Decoder: ~Copyable, ~Escapable {
         default:
             throw mismatch("float")
         }
+
         try Object.checkError("Unable to decode a Python float.")
         return value
     }
@@ -113,11 +108,7 @@ public struct Decoder: ~Copyable, ~Escapable {
                 throw mismatch("list, tuple or dict")
             }
 
-            let result = unsafe PyObject_Length(pointer)
-            guard result >= 0 else {
-                throw Object.failure("Unable to read a Python container.")
-            }
-            return result
+            return try containerCount()
         }
     }
 
@@ -141,6 +132,32 @@ public struct Decoder: ~Copyable, ~Escapable {
         return try keys.decode(as: [String].self)
     }
 
+    // MARK: Container traversal
+
+    borrowing func sequenceCount() throws -> Int {
+        try requireValueType(CPython_ValueSequence, expected: "list or tuple")
+        return try containerCount()
+    }
+
+    private borrowing func containerCount() throws -> Int {
+        let count = unsafe PyObject_Length(pointer)
+        guard count >= 0 else {
+            throw Object.failure("Unable to read a Python container.")
+        }
+        return count
+    }
+
+    // Each element needs an owned reference because conversion can mutate the list.
+    borrowing func mapSequence<Element>(
+        count: Int,
+        _ transform: (borrowing Object) throws -> Element,
+    ) throws -> [Element] {
+        try (0 ..< count).map { index in
+            let item = unsafe try Object.take(PySequence_GetItem(pointer, index), in: self)
+            return try transform(item)
+        }
+    }
+
     borrowing func dictionary<Element: Decodable>(
         of type: Element.Type,
     ) throws -> [String: Element] {
@@ -160,9 +177,11 @@ public struct Decoder: ~Copyable, ~Escapable {
         return result
     }
 
+    // MARK: Lookup and validation
+
     @_lifetime(borrow self)
     private borrowing func item(_ key: Object.Item.Key) -> Object.Item {
-        unsafe Object.Item(container: pointer, key: key, depth: depth + 1, in: self)
+        unsafe Object.Item(container: pointer, key: key, in: self)
     }
 
     private borrowing func checkedValueType() throws -> CPython_ValueType {
@@ -178,9 +197,5 @@ public struct Decoder: ~Copyable, ~Escapable {
 
     func mismatch(_ expected: String) -> Failure {
         Failure(.typeError, message: "Expected Python \(expected).")
-    }
-
-    private func overflow<T>(_ type: T.Type) -> Failure {
-        Failure(.overflowError, message: "Python integer does not fit \(type).")
     }
 }

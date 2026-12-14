@@ -40,10 +40,7 @@ public extension Context {
         _ value: consuming T,
         forKey name: String,
     ) async throws {
-        let transfer = Session.Transfer(consume value)
-        try withAccess { context in
-            try context.set(transfer.take(), forKey: name)
-        }
+        try withAccess { try $0.set(value, forKey: name) }
     }
 
     func remove(_ name: String) async throws {

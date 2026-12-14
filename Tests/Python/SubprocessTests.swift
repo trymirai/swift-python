@@ -21,7 +21,7 @@ private import Musl
 struct SubprocessTests {
     @Test
     func capturesOutput() async throws {
-        let session = try await subprocessSession()
+        let session = try await Runtime().session()
         defer { await session.close() }
 
         let execution = try await session.evaluate("""
@@ -40,11 +40,22 @@ struct SubprocessTests {
 
     #if os(macOS) || os(Linux)
     @Test
+    func execReplacesTheHostProcess() async {
+        await #expect(processExitsWith: .exitCode(42)) {
+            let session = try await Runtime().session()
+            _ = try await session.evaluate("""
+            import os
+            os.execv("/bin/sh", ["sh", "-c", "exit 42"])
+            """)
+        }
+    }
+
+    @Test
     func closedPipesRaiseBrokenPipeError() async {
         await #expect(processExitsWith: .success) {
             try useDefaultBrokenPipeSignal()
 
-            let session = try await Runtime(options: [.subprocesses]).session()
+            let session = try await Runtime().session()
             defer { await session.close() }
 
             let execution = try await session.evaluate("""
@@ -80,7 +91,7 @@ struct SubprocessTests {
 
     @Test
     func closedSubprocessOutputDeliversSIGPIPE() async throws {
-        let session = try await subprocessSession()
+        let session = try await Runtime().session()
         defer { await session.close() }
 
         let execution = try await session.evaluate("""
@@ -101,17 +112,33 @@ struct SubprocessTests {
     }
 
     @Test
-    func defaultRuntimeDisallowsStartingAProcess() async throws {
-        let runtime = try await Runtime()
-        let session = try await runtime.session()
-        defer { await session.close() }
+    func nativeSpawnAndWaitAreAvailable() async throws {
+        try await evaluateInFreshSession("""
+        import os
 
-        await #expect(throws: Python::Failure.self) {
-            try await session.evaluate("""
-            import subprocess
-            _ = subprocess.run(["/bin/sh", "-c", ":"], check=True)
-            """)
-        }
+        pid = os.posix_spawn("/bin/sh", ["sh", "-c", "exit 7"], os.environ)
+        child, status = os.waitpid(pid, 0)
+        assert child == pid and os.waitstatus_to_exitcode(status) == 7
+        """)
+    }
+
+    @Test
+    func nativeWaitCanReapAChildBeforeTheEvaluationEnds() async throws {
+        let session = try await Runtime().session()
+        defer { await session.close() }
+        _ = try await session.evaluate("""
+        import os, subprocess
+
+        child = subprocess.Popen(["/bin/sh", "-c", "exit 7"], close_fds=False)
+        pid, status = os.waitpid(child.pid, os.WUNTRACED)
+        assert pid == child.pid and os.waitstatus_to_exitcode(status) == 7
+
+        if hasattr(os, "wait4"):
+            second = subprocess.Popen(["/bin/sh", "-c", "exit 8"])
+            pid, status, _ = os.wait4(second.pid, 0)
+            assert pid == second.pid and os.waitstatus_to_exitcode(status) == 8
+        """)
+        try await expectStdout("42\n", from: "6 * 7", in: session)
     }
 
     @Test
@@ -123,7 +150,7 @@ struct SubprocessTests {
             print(subprocess.check_output(["/bin/sh", "-c", "printf script"]).decode())
             """.write(toFileAt: script)
 
-            let runtime = try await Runtime(options: [.subprocesses])
+            let runtime = try await Runtime()
             let execution = try await runtime.run(script: script.string)
 
             #expect(execution.end == .finished)
@@ -135,7 +162,7 @@ struct SubprocessTests {
     func waitsForChildrenBeforePublishing() async throws {
         try await withTemporaryDirectory { directory in
             let output = directory.appending("child.txt")
-            let session = try await subprocessSession()
+            let session = try await Runtime().session()
             defer { await session.close() }
 
             try await session.set(output.string, forKey: "path")
@@ -146,12 +173,7 @@ struct SubprocessTests {
                 child = subprocess.Popen(["/bin/sh", "-c", 'printf done > "$1"', "sh", path])
                 """,
                 committing: { commit in
-                    let data = try await FileSystem.shared.withFileHandle(
-                        forReadingAt: output,
-                    ) { handle in
-                        try await handle.readToEnd(maximumSizeAllowed: .bytes(64))
-                    }
-                    #expect(String(decoding: data.readableBytesView, as: UTF8.self) == "done")
+                    #expect(try await readText(at: output) == "done")
                     try commit.seal()
                 },
             )
@@ -162,7 +184,7 @@ struct SubprocessTests {
 
     @Test
     func stopsWaitingAtTheExecutionDeadline() async throws {
-        let session = try await subprocessSession()
+        let session = try await Runtime().session()
         defer { await session.close() }
 
         // Load subprocess before timing the child's blocking wait.
@@ -181,12 +203,12 @@ struct SubprocessTests {
 
         #expect(execution.end == .stopped)
         #expect(execution.output.stdout == "started\n")
-        #expect(try await session.evaluate("6 * 7").output.stdout == "42\n")
+        try await expectStdout("42\n", from: "6 * 7", in: session)
     }
 
     @Test
     func cancellingTheTaskStopsTheProcessGroup() async throws {
-        let session = try await subprocessSession()
+        let session = try await Runtime().session()
         defer { await session.close() }
 
         // The child outlives the test limit so completion requires killing its process group.
@@ -207,30 +229,24 @@ struct SubprocessTests {
         )
 
         #expect(execution.end == .stopped)
-        #expect(try await session.evaluate("6 * 7").output.stdout == "42\n")
+        try await expectStdout("42\n", from: "6 * 7", in: session)
     }
 
     @Test
     func rejectsReturningWithALiveChildAndOpenPipe() async throws {
-        let session = try await subprocessSession()
+        let session = try await Runtime().session()
         defer { await session.close() }
 
-        do {
-            _ = try await session.evaluate("""
+        let error = try await #require(throws: (any Swift::Error).self) {
+            try await session.evaluate("""
             import subprocess
 
             child = subprocess.Popen(["/bin/sleep", "30"], stdout=subprocess.PIPE)
             """)
-            Issue.record("An open PIPE was accepted at the end of the execution.")
-        } catch {
-            #expect(String(describing: error).contains("open PIPE"))
         }
+        #expect(String(describing: error).contains("open PIPE"))
 
-        #expect(try await session.evaluate("6 * 7").output.stdout == "42\n")
-    }
-
-    private func subprocessSession() async throws -> Session {
-        try await Runtime(options: [.subprocesses]).session()
+        try await expectStdout("42\n", from: "6 * 7", in: session)
     }
 }
 

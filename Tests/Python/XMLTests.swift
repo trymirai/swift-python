@@ -7,22 +7,24 @@ import Python
 import Testing
 
 @Test
-func xmlParsersUseSessionFileAccess() async throws {
+func xmlParsersReadFilesOutsideTheImportDirectory() async throws {
     try await withTemporaryDirectory { root in
-        let allowed = root.appending("allowed")
-        let source = allowed.appending("document.xml")
-        let denied = root.appending("denied.xml")
-        try await FileSystem.shared.createDirectory(at: allowed, withIntermediateDirectories: false)
+        let directory = root.appending("directory")
+        let source = directory.appending("document.xml")
+        let other = root.appending("other.xml")
+        try await FileSystem.shared.createDirectory(
+            at: directory,
+            withIntermediateDirectories: false,
+        )
         try await "<document><value>42</value></document>".write(toFileAt: source)
-        try await "<protected/>".write(toFileAt: denied)
+        try await "<additional/>".write(toFileAt: other)
 
         let runtime = try await Python::Runtime()
-        let session = try await runtime.session(
-            directory: allowed.string,
-        )
+        let session = try await runtime.session(directory: directory.string)
         defer { await session.close() }
+
         try await session.set(source.string, forKey: "source")
-        try await session.set(denied.string, forKey: "denied")
+        try await session.set(other.string, forKey: "other")
 
         let result = try await session.evaluate("""
         import _elementtree
@@ -32,17 +34,12 @@ func xmlParsersUseSessionFileAccess() async throws {
 
         assert tree.XMLParser is _elementtree.XMLParser
         assert tree.parse(source).getroot().findtext('value') == '42'
-        assert dom.parse(source).documentElement.tagName == 'document'
-        with open(source, 'rb') as file:
-            assert expat.ParserCreate().ParseFile(file) == 1
+        assert tree.parse(other).getroot().tag == 'additional'
 
-        for read in (tree.parse, dom.parse, lambda path: expat.ParserCreate().ParseFile(open(path, 'rb'))):
-            try:
-                read(denied)
-            except PermissionError:
-                pass
-            else:
-                raise AssertionError('XML read bypassed file access')
+        for path, name in [(source, 'document'), (other, 'additional')]:
+            assert dom.parse(path).documentElement.tagName == name
+            with open(path, 'rb') as file:
+                assert expat.ParserCreate().ParseFile(file) == 1
         """)
         #expect(result.end == .finished)
     }
@@ -61,8 +58,10 @@ func xmlParserStateRemainsAfterFailure() async throws {
 
     element = tree.Element('root', {'value': 'original'})
     alias = element
+
     parser = tree.XMLParser()
     parser.feed('<root>')
+
     events = []
     raw = expat.ParserCreate()
     raw.StartElementHandler = lambda name, attributes: events.append(name)

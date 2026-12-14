@@ -7,15 +7,11 @@ import SystemPackage
 extension StandardLibraryBuilder {
     func writePatchedSources() async throws {
         let sources: [(input: String, output: String)] = [
-            ("Modules/_io/fileio.c", "FileIO.c"),
             ("Python/fileutils.c", "FileUtils.c"),
             ("Modules/posixmodule.c", "PosixModule.c"),
             ("Modules/_posixsubprocess.c", "PosixSubprocess.c"),
-            ("Python/import.c", "Import.c"),
             ("Modules/socketmodule.c", "SocketModule.c"),
             ("Modules/_ssl.c", "SSLModule.c"),
-            ("Modules/selectmodule.c", "SelectModule.c"),
-            ("Modules/_threadmodule.c", "ThreadModule.c"),
             ("Lib/subprocess.py", "subprocess.py"),
         ]
 
@@ -33,7 +29,7 @@ extension StandardLibraryBuilder {
 
     private func applyPatches(in directory: FilePath) async throws {
         let patches = workspace.packageDirectory.appending("Tools/CPythonPatches")
-        for name in ["FileAccess.patch", "ThreadHandles.patch", "Network.patch"] {
+        for name in ["Subprocess.patch", "Network.patch"] {
             let patch = patches.appending(name)
             try await workspace.run(
                 "/usr/bin/patch",

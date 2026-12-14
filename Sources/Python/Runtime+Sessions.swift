@@ -2,108 +2,109 @@
 //  Created by Anton Spivak
 //
 
+import Synchronization
+
 public extension Runtime {
+    /// The CPython interpreter used by a session in the calling process.
+    enum Interpreter: Sendable, Equatable {
+        /// A fresh interpreter with its own GIL. Reset creates another on the next call.
+        case subinterpreter
+
+        /// The process's main interpreter. Only one session can use it per process lifetime.
+        case main
+    }
+
     /// Prepares dependencies and returns a session that starts Python on first use.
     ///
-    /// A project supplies dependencies through `requirements.txt` or `pyproject.toml` at its root.
-    /// Pass a stable `environmentDirectory` to reuse local packages
-    /// across sessions. Call `Session.initialize(redirecting:)` to start Python explicitly.
+    /// Use `.main` for native modules that require the main interpreter. The process can
+    /// create only one such session, even across runtimes. Closing it never releases the claim.
+    /// Failed startup closes the session because Python may already hold user state.
     ///
+    /// Call `Session.initialize` to run startup explicitly. Reuse `environmentDirectory`
+    /// across sessions to keep local packages.
+    ///
+    /// A project supplies dependencies through `requirements.txt` or `pyproject.toml` at its root.
     /// Local installations take precedence over session packages, followed by the
     /// runtime's packages. A project with an empty `packages` list uses its
     /// `site-packages` directory or the matching site-packages in its `.venv`.
     /// The first source of each distribution supplies its version. Incompatible
     /// requirements fail during preparation.
     ///
-    /// `directory` and `importPaths` grant read access alongside project and package roots.
-    /// The delegate decides other access. Relative OS paths use the process working directory.
-    ///
-    /// Changes made before an error or interruption remain in the Python namespace.
-    /// Filesystem and native resource operations take effect immediately.
+    /// Python runs in the calling process with its filesystem access. The directory and
+    /// import paths affect module lookup. Relative file paths use the process working directory.
     func session(
         _ startup: Session.Startup = .source(""),
+        interpreter: Interpreter = .subinterpreter,
         directory: String? = nil,
         environmentDirectory: String? = nil,
         packages: [PackageSource] = [],
         importPaths: [String] = [],
         modules: [any ModuleHost.Type] = [],
         history: Session.History? = nil,
-        delegate: (any Session.Delegate)? = nil,
     ) async throws -> Session {
         try await session(
             startup,
+            interpreter: interpreter,
             directory: directory,
             environmentDirectory: environmentDirectory,
             packages: packages,
             importPaths: importPaths,
-            modules: modules,
-            moduleDefinitions: [],
+            moduleDefinitions: Module.Catalog.resolve(modules),
             history: history,
-            delegate: delegate,
         )
     }
 
-    /// Opens a project session with the package sources from a previous preparation.
+    /// Uses the requirements and package sources captured by `prepare`.
+    /// Project source files remain live. Call `session.packages.resolve()` to reread requirements.
     ///
-    /// Each session has its own interpreter. A missing `module` selects the first project package.
+    /// A missing `module` selects the first project package. The same process-wide limit
+    /// applies to `.main` sessions created from prepared resources.
     func session(
         _ resources: ProjectResources,
         module: String? = nil,
+        interpreter: Interpreter = .subinterpreter,
         directory: String? = nil,
         environmentDirectory: String? = nil,
         importPaths: [String] = [],
         modules: [any ModuleHost.Type] = [],
         history: Session.History? = nil,
-        delegate: (any Session.Delegate)? = nil,
     ) async throws -> Session {
         try await session(
             .project(directory: resources.project.string, module: module),
+            interpreter: interpreter,
             directory: directory,
             environmentDirectory: environmentDirectory,
             packages: resources.sources,
             importPaths: importPaths,
-            modules: modules,
+            moduleDefinitions: Module.Catalog.resolve(modules),
             history: history,
-            delegate: delegate,
+            prepared: resources,
         )
     }
+}
+
+extension Runtime {
+    // Relaxed ordering is enough because this flag publishes no session data.
+    private static let mainSessionClaimed: Atomic<Bool> = .init(false)
 
     package func session(
         _ startup: Session.Startup = .source(""),
+        interpreter: Interpreter = .subinterpreter,
         directory: String? = nil,
         environmentDirectory: String? = nil,
         packages: [PackageSource] = [],
         importPaths: [String] = [],
-        modules: [any ModuleHost.Type] = [],
         moduleDefinitions: [Module],
         history: Session.History? = nil,
-        delegate: (any Session.Delegate)? = nil,
-    ) async throws -> Session {
-        let definitions = try Module.Catalog.resolve(modules, definitions: moduleDefinitions)
-        return try await makeSession(
-            startup,
-            directory: directory.map(Path.init),
-            environmentDirectory: environmentDirectory.map(Path.init),
-            packages: packages.map { try $0.resolved() },
-            importPaths: importPaths.map(Path.init),
-            modules: definitions,
-            history: history,
-            delegate: delegate,
-        )
-    }
-
-    internal func makeSession(
-        _ startup: Session.Startup = .source(""),
-        directory: Path?,
-        environmentDirectory: Path?,
-        packages: [PackageSource.Resolved] = [],
-        importPaths: [Path],
-        modules: [Module],
-        history: Session.History? = nil,
         requirements: [String] = [],
-        delegate: (any Session.Delegate)?,
+        prepared: ProjectResources? = nil,
     ) async throws -> Session {
+        let directory = try directory.map(Path.init)
+        let environmentDirectory = try environmentDirectory.map(Path.init)
+        let packages = try packages.map { try $0.resolved() }
+        let importPaths = try importPaths.map(Path.init)
         let history = try history.map(Session.History.Store.init)
+
         let environment = Environment(
             directory: environmentDirectory,
             projectDirectory: try startup.projectDirectory.map(Path.init),
@@ -112,25 +113,37 @@ public extension Runtime {
             packaging: packaging,
         )
 
-        let executor: Interpreter.Executor
-        do {
-            try await environment.prepare()
-            executor = try Interpreter.Executor()
-        } catch {
-            await environment.close()
-            throw error
-        }
+        try await Self.prepare(environment, for: interpreter, using: prepared)
 
         return Session(
-            executor: executor,
+            interpreter: interpreter,
             directory: directory,
             importPaths: importPaths,
-            modules: modules,
+            modules: moduleDefinitions,
             startup: startup,
             history: history,
-            allowsSubprocesses: options.contains(.subprocesses),
             environment: environment,
-            delegate: delegate,
         )
+    }
+
+    private static func prepare(
+        _ environment: Environment,
+        for interpreter: Interpreter,
+        using resources: ProjectResources?,
+    ) async throws {
+        let claimsMain = interpreter == .main
+        if claimsMain, mainSessionClaimed.exchange(true, ordering: .relaxed) {
+            throw Failure("Only one session per process can use the main Python interpreter.")
+        }
+
+        do {
+            try await environment.prepare(resources)
+        } catch {
+            // The caller never received a session and Python hasn't run startup.
+            if claimsMain {
+                mainSessionClaimed.store(false, ordering: .relaxed)
+            }
+            throw error
+        }
     }
 }

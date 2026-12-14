@@ -12,21 +12,19 @@ public import Foundation
 /// Access its synchronous properties and methods inside `Session.enqueue` or a Swift export.
 @PythonImportedClass(module: "datetime", name: "date")
 public struct Date {
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var year: Int
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var month: Int
-    @PythonProperty(isReadOnly: true)
+    @PythonProperty
     public var day: Int
 
-    /// Creates a calendar date in the supplied context.
     @PythonInit
     public init(year: Int, month: Int, day: Int, in context: Context) throws
 
     @PythonInit
     public init(year: Int, month: Int, day: Int, in session: Session) async throws
 
-    /// Parses a Python ISO calendar date in the supplied context.
     public init(isoFormat text: String, in context: Context) throws {
         self = try context.call(Self.self, method: "fromisoformat", arguments: [text])
     }
@@ -61,6 +59,7 @@ public extension Foundation::Date {
     init(_ date: Python::Date, timeZone: TimeZone = .current) throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
+
         let components = try DateComponents(year: date.year, month: date.month, day: date.day)
         guard let instant = calendar.date(from: components) else {
             throw Failure(.valueError, message: "Cannot represent this calendar date.")

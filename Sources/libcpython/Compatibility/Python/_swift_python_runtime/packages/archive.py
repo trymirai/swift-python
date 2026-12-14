@@ -66,9 +66,6 @@ class Archive:
         if any(name.startswith("/") or ".." in name.split("/") for name in self.names):
             raise ValueError("Invalid package archive path")
 
-        if any(name.endswith((".so", ".dylib", ".pyd", ".dll")) for name in self.names):
-            raise ImportError("Embedded archives support Python code and resources only")
-
     def contains_path(self, path: str) -> bool:
         return path == self.root or path.startswith(self.root + "/")
 

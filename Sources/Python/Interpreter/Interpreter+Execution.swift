@@ -9,7 +9,7 @@ extension Interpreter {
         _ startup: Session.Startup,
         importPaths: [Runtime.Path],
         redirecting redirects: [Session.Stream: Runtime.Path],
-        execution: Session.Control,
+        execution: Interpreter.Control,
     ) throws -> Output {
         let output = try execute(
             "initialize",
@@ -29,32 +29,17 @@ extension Interpreter {
     }
 
     borrowing func evaluate(
-        _ source: Source,
-        filename: String?,
-        number: Int?,
-        redirecting redirects: [Session.Stream: Runtime.Path],
-        execution: Session.Control,
+        _ request: EvaluationRequest,
+        execution: Interpreter.Control,
     ) throws -> Output {
-        func runRequest<Request: Encodable>(
-            _ function: String,
-            _ request: Request,
-        ) throws -> Output {
-            try execute(
-                function,
-                source: request,
-                filename: filename,
-                redirecting: redirects,
-                streamsOutput: execution.hasOutputHandler,
-                execution: execution,
-            )
-        }
-
-        switch source {
-        case let .interactive(source):
-            return try runRequest("evaluate", InteractiveRequest(source: source, number: number))
-        case let .script(source, arguments):
-            return try runRequest("run_script", ScriptRequest(source: source, arguments: arguments))
-        }
+        try execute(
+            request.source.function,
+            source: request,
+            filename: request.filename,
+            redirecting: request.redirects,
+            streamsOutput: execution.hasOutputHandler,
+            execution: execution,
+        )
     }
 
     @_lifetime(borrow owner)
@@ -70,7 +55,7 @@ extension Interpreter {
         filename: String?,
         redirecting redirects: [Session.Stream: Runtime.Path],
         streamsOutput: Bool = false,
-        execution: Session.Control,
+        execution: Interpreter.Control,
     ) throws -> Output {
         try pThread.withAttached(execution: execution) { attachment in
             let module = try Self.executionModule(in: attachment)
@@ -86,7 +71,6 @@ extension Interpreter {
             return try Self.withRedirectedStreams(redirects, in: attachment) { streams in
                 let result = unsafe try function.callInterruptibly(
                     [source.pointer, filename.pointer, control.pointer, streams.pointer],
-                    using: execution,
                 )
 
                 return try result.decode(as: Reply.self).outputOrThrow()
@@ -99,19 +83,18 @@ extension Interpreter {
         in attachment: borrowing PThread.Attachment,
         _ body: (borrowing Object) throws -> Result,
     ) throws -> Result {
-        let descriptors = try Session.Stream.Descriptors.open(redirects)
-        let streams = try Object(encoding: descriptors.numbers, in: attachment)
-
-        let scope = PThread.Scope.current!
-        let previousStreams = exchange(&scope.streams, with: descriptors)
-        Session.Stream.Descriptors.bind(descriptors)
-        defer {
-            scope.streams = previousStreams
-            // Clear the native borrowing slots before the descriptor owner closes them.
-            Session.Stream.Descriptors.bind(nil)
-            withExtendedLifetime(descriptors) {}
+        guard !redirects.isEmpty else {
+            return try body(Object(encoding: [String: Int32](), in: attachment))
         }
 
+        guard let scope = PThread.Scope.current else {
+            throw Failure.closed
+        }
+        let descriptors = try Session.Stream.Descriptors(redirects)
+        let streams = try Object(encoding: descriptors.numbers, in: attachment)
+
+        let previousStreams = exchange(&scope.streams, with: descriptors)
+        defer { scope.streams = previousStreams }
         return try body(streams)
     }
 }
@@ -122,6 +105,15 @@ extension Interpreter {
     enum Source: Sendable {
         case interactive(String)
         case script(String, arguments: [String])
+
+        fileprivate var function: String {
+            switch self {
+            case .interactive:
+                "evaluate"
+            case .script:
+                "run_script"
+            }
+        }
     }
 }
 
@@ -147,30 +139,26 @@ private extension Interpreter {
     }
 }
 
-// MARK: - Interpreter.InteractiveRequest
+// MARK: - Interpreter.EvaluationRequest
 
-private extension Interpreter {
-    struct InteractiveRequest: Encodable {
-        let source: String
+extension Interpreter {
+    struct EvaluationRequest: Encodable, Sendable {
+        let source: Source
         let number: Int?
 
-        func encode(to encoder: inout Encoder) throws {
-            try encoder.encode(source, forKey: "source")
-            try encoder.encode(number, forKey: "number")
-        }
-    }
-}
-
-// MARK: - Interpreter.ScriptRequest
-
-private extension Interpreter {
-    struct ScriptRequest: Encodable {
-        let source: String
-        let arguments: [String]
+        // Python receives the filename and stream descriptors as separate arguments.
+        let filename: String?
+        let redirects: [Session.Stream: Runtime.Path]
 
         func encode(to encoder: inout Encoder) throws {
-            try encoder.encode(source, forKey: "source")
-            try encoder.encode(arguments, forKey: "arguments")
+            switch source {
+            case let .interactive(source):
+                try encoder.encode(source, forKey: "source")
+                try encoder.encode(number, forKey: "number")
+            case let .script(source, arguments):
+                try encoder.encode(source, forKey: "source")
+                try encoder.encode(arguments, forKey: "arguments")
+            }
         }
     }
 }

@@ -14,8 +14,11 @@ public extension Session {
         private let history: History.Store
         private let isConsumed: Mutex<Bool> = .init(false)
 
-        init(number: Int, history: History.Store) {
-            self.number = number
+        init(in history: History.Store?) throws {
+            guard let history else {
+                throw Failure("Execution reservations require session history.")
+            }
+            self.number = try history.reserveNumber()
             self.history = history
         }
 
@@ -23,6 +26,7 @@ public extension Session {
             guard self.history === history else {
                 throw Failure("The reservation belongs to another Python session.")
             }
+
             return try isConsumed.withLock { consumed in
                 guard !consumed else {
                     throw Failure("The execution reservation has already been used.")
@@ -34,13 +38,10 @@ public extension Session {
     }
 
     /// Reserves a history number without running Python or waiting for the operation queue.
-    /// History must be enabled. Pass the reservation to one evaluate call; unused numbers
-    /// remain gaps. Reset preserves the counter and outstanding reservations.
+    /// Requires history. Unused numbers remain gaps. Reset preserves the counter
+    /// and outstanding reservations.
     nonisolated func reserve() throws -> Reservation {
-        guard let history else {
-            throw Failure("Execution reservations require session history.")
-        }
-        return try Reservation(number: history.reserveNumber(), history: history)
+        try Reservation(in: history)
     }
 }
 
@@ -49,13 +50,13 @@ public extension Session {
 public extension Session {
     /// Input sources and Python results retained by an interactive session.
     struct History: Sendable {
-        /// Evicting an input also removes its redirected source file, if any.
+        /// A redirected source file is removed when its last history entry expires.
         public let inputs: Retention
         public let outputs: Retention
 
         public init(
             inputs: Retention = .unlimited,
-            outputs: Retention = .last(32),
+            outputs: Retention = .unlimited,
         ) {
             self.inputs = inputs
             self.outputs = outputs
@@ -66,7 +67,7 @@ public extension Session {
 // MARK: - Session.History.Retention
 
 public extension Session.History {
-    /// Limits entries, rather than the size of the retained Python objects.
+    /// Counts entries regardless of the size of each Python object.
     enum Retention: Sendable {
         /// Retains the last n entries. The count must be positive.
         case last(Int)
@@ -85,6 +86,66 @@ public extension Session.History {
             if case let .last(count) = self, count <= 0 {
                 throw Failure("A history entry limit must be positive.")
             }
+        }
+    }
+}
+
+// MARK: - Session.History.Request
+
+extension Session.History {
+    // Explicit reservations are consumed on submission. Automatic numbers are
+    // assigned only after queue admission, in execution order.
+    struct Request: Sendable {
+        private let store: Store
+        private let source: String
+
+        let reservedNumber: Int?
+
+        init?(
+            source: Interpreter.Source,
+            enabled: Bool,
+            reservation: Session.Reservation?,
+            history: Store?,
+        ) throws {
+            guard enabled, case let .interactive(source) = source, let history else {
+                if reservation != nil {
+                    throw Failure("A reservation requires recorded interactive input.")
+                }
+                return nil
+            }
+
+            self.store = history
+            self.source = source
+            self.reservedNumber = try reservation?.claim(in: history)
+        }
+
+        func record(
+            redirecting redirects: [Session.Stream: Runtime.Path],
+            number: inout Int?,
+        ) async throws {
+            let destination = try sourceDestination(in: redirects)
+            let next = try number ?? store.reserveNumber()
+
+            // Even an interrupted write must report its assigned number.
+            number = next
+            try await store.save(source, number: next, destination: destination)
+        }
+
+        private func sourceDestination(
+            in redirects: [Session.Stream: Runtime.Path],
+        ) throws -> Runtime.Path? {
+            guard let destination = redirects[.source] else {
+                return nil
+            }
+
+            let sourcePath = destination.file.lexicallyNormalized()
+            let hasConflictingRedirect = redirects.contains { stream, path in
+                stream != .source && path.file.lexicallyNormalized() == sourcePath
+            }
+            guard !hasConflictingRedirect else {
+                throw Failure("A source history file must be separate from standard streams.")
+            }
+            return destination
         }
     }
 }

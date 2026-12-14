@@ -25,20 +25,19 @@ extension Object {
     }
 
     static func raise(_ error: any Swift.Error) {
-        let name: ExceptionName
-        let message: String
-        if let failure = error as? Failure, case let .exception(exception) = failure.kind {
-            // The C bridge looks up the name through a null-terminated string.
-            name = exception.rawValue.utf8.contains(0) ? .runtimeError : exception
-            message = failure.message
-        } else {
-            name = .runtimeError
-            message = String(describing: error)
-        }
-
+        let (name, message) = exceptionDetails(for: error)
         message.withCString { bytes in
             unsafe CPython_RaiseSwiftError(name.rawValue, bytes, message.utf8.count)
         }
+    }
+
+    private static func exceptionDetails(for error: any Swift.Error) -> (ExceptionName, String) {
+        guard let failure = error as? Failure, case let .exception(name) = failure.kind else {
+            return (.runtimeError, String(describing: error))
+        }
+
+        // CPython reads the exception name as a null-terminated string.
+        return (name.rawValue.utf8.contains(0) ? .runtimeError : name, failure.message)
     }
 
     static func failure(_ fallback: String) -> Failure {
@@ -49,7 +48,13 @@ extension Object {
 
         let name = unsafe takeExceptionText(CPython_ExceptionName(exception))
         let message = unsafe takeExceptionText(PyObject_Str(exception)) ?? fallback
-        return Failure(name.map(ExceptionName.init(rawValue:)) ?? .runtimeError, message: message)
+        let traceback = unsafe takeExceptionText(CPython_ExceptionTraceback(exception))
+
+        return Failure(
+            kind: .exception(name.map(ExceptionName.init(rawValue:)) ?? .runtimeError),
+            message: message,
+            traceback: traceback,
+        )
     }
 
     @unsafe

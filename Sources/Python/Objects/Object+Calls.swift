@@ -63,6 +63,7 @@ public extension Object {
         keywords: [(String, any Encodable)] = [],
     ) throws -> Object {
         _ = try Interpreter.Storage.requireCurrent()
+
         switch (arguments.count, keywords.isEmpty) {
         case (0, true):
             return try callWithoutArguments()
@@ -73,7 +74,7 @@ public extension Object {
         }
 
         let positional = try positionalArguments(arguments)
-        if keywords.isEmpty {
+        guard !keywords.isEmpty else {
             return unsafe try call(positional: positional)
         }
 
@@ -141,6 +142,16 @@ extension Object {
 
     private borrowing func addKeyword(_ name: String, value: any Encodable) throws {
         let key = try Object(encoding: name, in: self)
+        try requireNewKeyword(key, named: name)
+
+        let value = try Object(encoding: value, in: self)
+        try Self.check(
+            unsafe PyDict_SetItem(pointer, key.pointer, value.pointer),
+            "Unable to set a Python keyword.",
+        )
+    }
+
+    private borrowing func requireNewKeyword(_ key: borrowing Object, named name: String) throws {
         let present = unsafe PyDict_Contains(pointer, key.pointer)
         guard present >= 0 else {
             throw Self.failure("Unable to check a Python keyword.")
@@ -148,12 +159,6 @@ extension Object {
         guard present == 0 else {
             throw Failure(.typeError, message: "Repeated keyword argument '\(name)'.")
         }
-
-        let value = try Object(encoding: value, in: self)
-        try Self.check(
-            unsafe PyDict_SetItem(pointer, key.pointer, value.pointer),
-            "Unable to set a Python keyword.",
-        )
     }
 
     private borrowing func setTupleItem(_ value: consuming Object, at index: Int) throws {
@@ -170,33 +175,14 @@ extension Object {
     @unsafe
     borrowing func callInterruptibly(
         _ arguments: [UnsafeMutablePointer<PyObject>],
-        using execution: Session.Control,
     ) throws -> Object {
-        let context = unsafe Unmanaged.passUnretained(execution).toOpaque()
-
-        execution.beginEvaluation(in: CPython_InterpreterKey(nil))
-        defer {
-            execution.endEvaluation()
-            withExtendedLifetime(execution) {}
-        }
-
         let result = arguments.withUnsafeBufferPointer { arguments in
             unsafe CPython_CallInterruptibly(
                 pointer,
                 arguments.baseAddress,
                 arguments.count,
-                context,
-                { context in unsafe Object.interrupt(context) },
             )
         }
         return unsafe try Self.take(result, in: self)
-    }
-
-    static func interrupt(_ context: UnsafeMutableRawPointer?) -> Bool {
-        guard let context = unsafe context else {
-            return false
-        }
-        let control = unsafe Unmanaged<Session.Control>.fromOpaque(context).takeUnretainedValue()
-        return control.deliverInterruption()
     }
 }

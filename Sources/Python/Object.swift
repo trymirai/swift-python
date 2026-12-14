@@ -26,6 +26,12 @@ public struct Object: ~Copyable, ~Escapable {
 }
 
 public extension Object {
+    /// Retains this object across calls within the current interpreter generation.
+    @available(
+        *,
+        deprecated,
+        message: "Use decode(as: Python::Reference.self) inside the current context."
+    )
     borrowing func retain(in context: borrowing Context) throws -> Reference {
         try context.checkAccess()
         return unsafe try context.references.retain(pointer)

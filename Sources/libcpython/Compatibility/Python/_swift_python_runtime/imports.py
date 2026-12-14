@@ -3,6 +3,7 @@
 import importlib
 import os
 import sys
+from contextlib import contextmanager
 from importlib.machinery import ModuleSpec, PathFinder
 from types import ModuleType
 
@@ -37,8 +38,7 @@ def _loaded_source_modules(names: list[str]) -> list[tuple]:
     return loaded
 
 
-def update_imports(change: tuple[list[str], list[str]], unused=None, control=None) -> None:
-    paths, names = change
+def update_imports(paths: list[str], names: list[str]) -> None:
     # Validate the entire batch before changing import roots or evicting modules.
     loaded = _loaded_source_modules(names)
 
@@ -99,14 +99,19 @@ class _ModuleFinder:
             spec.loader = _ModuleLoader(spec.loader, text, filename(fullname), self.execute)
 
 
-def import_module(name: str, execute) -> ModuleType:
-    finder = _ModuleFinder(name, execute)
+@contextmanager
+def _first_finder(finder):
     sys.meta_path.insert(0, finder)
     try:
-        return importlib.import_module(name)
+        yield
     finally:
         if finder in sys.meta_path:
             sys.meta_path.remove(finder)
+
+
+def import_module(name: str, execute) -> ModuleType:
+    with _first_finder(_ModuleFinder(name, execute)):
+        return importlib.import_module(name)
 
 
 class _ProjectFinder:
@@ -130,17 +135,19 @@ class _ProjectFinder:
             f"Startup module {self.name!r} was not found in project {self.directory!r}."
         )
 
+    def _belongs_to_project(self, module) -> bool:
+        spec = getattr(module, "__spec__", None)
+        if spec is None:
+            return False
+        paths = (spec.origin,) if spec.origin else spec.submodule_search_locations or ()
+        return any(self._contains(path) for path in paths)
+
     def check_loaded(self) -> None:
         # Python consults sys.modules before any finder, including for parent packages.
         fullname = self.name
         while fullname:
-            if fullname in sys.modules:
-                spec = getattr(sys.modules[fullname], "__spec__", None)
-                if spec is None:
-                    raise self._missing()
-                paths = (spec.origin,) if spec.origin else spec.submodule_search_locations or ()
-                if not any(self._contains(path) for path in paths):
-                    raise self._missing()
+            if fullname in sys.modules and not self._belongs_to_project(sys.modules[fullname]):
+                raise self._missing()
             fullname = fullname.rpartition(".")[0]
 
     def find_spec(self, fullname: str, path=None, target=None) -> ModuleSpec | None:
@@ -189,9 +196,5 @@ def import_project(
     # Limit only the startup module and its parents. Dependencies use the usual import paths.
     finder = _ProjectFinder(directory, name, import_paths)
     finder.check_loaded()
-    sys.meta_path.insert(0, finder)
-    try:
+    with _first_finder(finder):
         return import_module(name, execute)
-    finally:
-        if finder in sys.meta_path:
-            sys.meta_path.remove(finder)

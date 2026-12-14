@@ -9,21 +9,21 @@ extension PThread {
     @safe
     final class Scope {
         let storage: Interpreter.Storage
-        let execution: Session.Control?
+        let execution: Interpreter.Control?
 
         @unsafe
         private let task: UnsafeCurrentTask?
 
         var invocation: Context.Invocation?
         private var callbackExecutor: Interpreter.CallbackExecutor?
-        var constructedWrappers: [Reference] = []
 
         var streams: Session.Stream.Descriptors?
+        var constructedWrappers: [Reference] = []
 
         @unsafe
         private init(
             storage: Interpreter.Storage,
-            execution: Session.Control?,
+            execution: Interpreter.Control?,
             streams: Session.Stream.Descriptors?,
             task: UnsafeCurrentTask?,
         ) {
@@ -57,7 +57,7 @@ extension PThread {
             return executor
         }
 
-        // Register only while attached: the GIL keeps the thread-state pointers alive.
+        // The GIL keeps the registered thread state alive for the duration of the evaluation.
         func withEvaluation<Result: ~Copyable>(
             inheritingOperation: Bool = false,
             _ body: () throws -> Result,
@@ -66,18 +66,8 @@ extension PThread {
                 return try body()
             }
 
-            execution.beginEvaluation(in: storage.key)
-            defer { execution.endEvaluation() }
-
-            var evaluation = unsafe CPython_Evaluation(
-                context: Unmanaged.passUnretained(execution).toOpaque(),
-                interrupt: { context in unsafe Object.interrupt(context) },
-            )
-            return try withUnsafeMutablePointer(to: &evaluation) { pointer in
-                let previous = unsafe CPython_SetEvaluation(pointer)
-                defer { _ = unsafe CPython_SetEvaluation(previous) }
-
-                return try storage.withOperationContext(
+            return try execution.interruption.withEvaluation(in: storage.key) {
+                try storage.withOperationContext(
                     execution,
                     forCallback: inheritingOperation,
                     body,
@@ -87,10 +77,11 @@ extension PThread {
 
         static func run<Result: ~Copyable>(
             storage: Interpreter.Storage,
-            execution: Session.Control?,
+            execution: Interpreter.Control?,
             streams: Session.Stream.Descriptors? = nil,
             _ body: (Scope) throws -> Result,
         ) rethrows -> Result {
+            // withUnsafeCurrentTask requires a copyable return value.
             var result: Result?
             unsafe try withUnsafeCurrentTask { task in
                 let scope = unsafe Scope(
@@ -99,15 +90,25 @@ extension PThread {
                     streams: streams,
                     task: task,
                 )
-                let previous = unsafe CPython_SetScope(Unmanaged.passUnretained(scope).toOpaque())
-                defer {
-                    _ = unsafe CPython_SetScope(previous)
-                    withExtendedLifetime(scope) {}
-                }
-
-                result = try body(scope)
+                result = try scope.withInstalledScope(body)
             }
             return result!
+        }
+
+        private func withInstalledScope<Result: ~Copyable>(
+            _ body: (Scope) throws -> Result,
+        ) rethrows -> Result {
+            let current = unsafe CPython_Scope(
+                context: Unmanaged.passUnretained(self).toOpaque(),
+                subprocesses: execution?.subprocesses.handle,
+            )
+            let previous = unsafe CPython_SetScope(current)
+            defer {
+                _ = unsafe CPython_SetScope(previous)
+                withExtendedLifetime(self) {}
+            }
+
+            return try body(self)
         }
     }
 }

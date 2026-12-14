@@ -10,37 +10,36 @@ extension Module {
     struct Catalog {
         private var exports: [Entry] = []
 
-        static func resolve(
-            _ moduleTypes: [any ModuleHost.Type],
-            definitions: [Module] = [],
-        ) throws -> [Module] {
+        static func resolve(_ moduleTypes: [any ModuleHost.Type]) throws -> [Module] {
             guard !moduleTypes.isEmpty else {
-                return definitions
+                return []
             }
 
             let catalog = Self()
-            var selectedModules = [ObjectIdentifier: any ModuleHost.Type]()
-            for type in moduleTypes {
-                selectedModules[ObjectIdentifier(type)] = type
-            }
-
             let classes = try catalog.makeClassDefinitions()
             let classesByModule = Dictionary(grouping: classes.values) { definition in
                 ObjectIdentifier(definition.module)
             }
 
-            Self.includeSuperclassModules(
-                in: &selectedModules,
+            let selectedModules = Self.modulesIncludingSuperclasses(
+                moduleTypes,
                 classes: classes,
                 classesByModule: classesByModule,
             )
 
             return try assembleModules(
                 selectedModules.values,
-                addingTo: definitions,
                 functionsByModule: catalog.functionsByModule(in: selectedModules),
                 classesByModule: classesByModule,
             )
+        }
+
+        static func duplicateClass() -> Failure {
+            failure("A Swift class was exported twice.")
+        }
+
+        static func unregisteredClass() -> Failure {
+            failure("The Swift class's module is not installed in this session.")
         }
 
         static func failure(_ message: String) -> Failure {
@@ -82,7 +81,7 @@ private extension Module.Catalog {
         for case let .classDefinition(definition) in exports {
             let key = ObjectIdentifier(definition.type)
             guard classes.updateValue(definition, forKey: key) == nil else {
-                throw Self.failure("A Swift class was exported twice.")
+                throw Self.duplicateClass()
             }
         }
 
@@ -110,31 +109,37 @@ private extension Module.Catalog {
         return nil
     }
 
-    private static func includeSuperclassModules(
-        in selectedModules: inout [ObjectIdentifier: any ModuleHost.Type],
+    private static func modulesIncludingSuperclasses(
+        _ requested: [any ModuleHost.Type],
         classes: [ObjectIdentifier: Module.Class],
         classesByModule: [ObjectIdentifier: [Module.Class]],
-    ) {
-        var pending = Array(selectedModules.keys)
-        while let module = pending.popLast() {
-            // Including a module also includes the bases of its other classes.
-            for definition in classesByModule[module, default: []] {
-                guard
-                    let superclass = definition.superclass,
-                    let parent = classes[ObjectIdentifier(superclass)]
-                else {
-                    continue
-                }
+    ) -> [ObjectIdentifier: any ModuleHost.Type] {
+        var selectedModules = [ObjectIdentifier: any ModuleHost.Type]()
+        var pending = [ObjectIdentifier]()
 
-                let parentModule = ObjectIdentifier(parent.module)
-                guard selectedModules[parentModule] == nil else {
-                    continue
-                }
-
-                selectedModules[parentModule] = parent.module
-                pending.append(parentModule)
+        func include(_ module: any ModuleHost.Type) {
+            let key = ObjectIdentifier(module)
+            if selectedModules.updateValue(module, forKey: key) == nil {
+                pending.append(key)
             }
         }
+
+        for type in requested {
+            include(type)
+        }
+
+        // Adding a module also brings in the bases of its other classes.
+        while let module = pending.popLast() {
+            for definition in classesByModule[module, default: []] {
+                if
+                    let superclass = definition.superclass,
+                    let parent = classes[ObjectIdentifier(superclass)]
+                {
+                    include(parent.module)
+                }
+            }
+        }
+        return selectedModules
     }
 
     private func attachMembers(to classes: inout [ObjectIdentifier: Module.Class]) throws {
@@ -173,19 +178,17 @@ private extension Module.Catalog {
 private extension Module.Catalog {
     private static func assembleModules(
         _ selected: some Sequence<any ModuleHost.Type>,
-        addingTo definitions: [Module],
         functionsByModule: [ObjectIdentifier: [Module.Function]],
         classesByModule: [ObjectIdentifier: [Module.Class]],
     ) throws -> [Module] {
-        var result = definitions
-        var names = Set(definitions.map(\.name))
+        var result = [Module]()
         let sortedModules = selected.sorted { left, right in
             left._pModuleName < right._pModuleName
         }
 
         for type in sortedModules {
             let name = type._pModuleName
-            guard names.insert(name).inserted else {
+            guard result.last?.name != name else {
                 throw Self.failure("Python module '\(name)' was declared twice.")
             }
 
@@ -251,9 +254,11 @@ private extension Module.Catalog {
             functions: functions,
         )
 
+        // Classes and functions share the same Python namespace.
         module.classes = classes.sorted { left, right in left.key < right.key }
         for index in module.classes.indices {
-            guard names.insert(module.classes[index].name).inserted else {
+            let className = module.classes[index].name
+            guard names.insert(className).inserted else {
                 throw Self.failure("A class and another export have the same Python name.")
             }
             try module.classes[index].validateMembers()
@@ -324,6 +329,7 @@ extension Module.Catalog: _ExportSink {
         name: String,
         documentation: String?,
         annotation: _ExportFunction.Annotation?,
+        isReadOnly: Bool,
         getter: @escaping @Sendable (Instance, borrowing Context, inout Encoder) throws -> Void,
         setter: (@Sendable (Instance, borrowing Decoder, borrowing Context) throws -> Void)?,
     ) {
@@ -339,7 +345,7 @@ extension Module.Catalog: _ExportSink {
         }
 
         func makeSetter() -> Module.Function? {
-            guard let setter else {
+            guard !isReadOnly, let setter else {
                 return nil
             }
 
@@ -359,14 +365,13 @@ extension Module.Catalog: _ExportSink {
             )
         }
 
-        let key = ObjectIdentifier(type)
         let property = Module.Class.Property(
             name: name,
             documentation: documentation,
             getter: makeGetter(),
             setter: makeSetter(),
         )
-        exports.append(.property(key, property))
+        exports.append(.property(ObjectIdentifier(type), property))
     }
 
     mutating func addStoredProperty<
@@ -397,10 +402,11 @@ extension Module.Catalog: _ExportSink {
             name: name,
             documentation: documentation,
             annotation: annotation,
+            isReadOnly: isReadOnly,
             getter: { instance, _, encoder in
                 try encoder.encode(instance.pPropertyOrNone(property))
             },
-            setter: isReadOnly ? nil : write,
+            setter: write,
         )
     }
 }

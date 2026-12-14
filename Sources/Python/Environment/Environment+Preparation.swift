@@ -22,32 +22,32 @@ extension Environment {
 }
 
 extension Environment {
-    func prepare() async throws {
+    func prepare(_ resources: Runtime.ProjectResources?) async throws {
         guard needsPreparation else {
             return
         }
 
-        try await Self.withPackageOperation { execution in
-            _ = try await apply(.resolve, canReplacePackages: true, execution: execution)
-        }
-    }
-
-    static func withPackageOperation<Result>(
-        _ operation: (Session.Control) async throws -> Result,
-    ) async throws -> Result {
-        let execution = try Session.Control()
-        return try await execution.withCancellation {
-            defer { _ = execution.finish() }
-            let result = try await operation(execution)
-            try execution.finishCheckingInterruption()
-            return result
+        do {
+            try await Interruption().run { interruption in
+                _ = try await apply(
+                    .resolve,
+                    canReplacePackages: true,
+                    interruption: interruption,
+                    prepared: resources,
+                )
+            }
+        } catch {
+            // A failed preparation has no session to release the lease or temporary directory.
+            await close()
+            throw error
         }
     }
 
     func apply(
         _ change: Change,
         canReplacePackages: Bool,
-        execution: Session.Control,
+        interruption: Interruption,
+        prepared: Runtime.ProjectResources? = nil,
     ) async throws -> Session.Packages.Change {
         if case .resolve = change, !needsPreparation, manifest == nil {
             return .applied
@@ -56,67 +56,81 @@ extension Environment {
         let (service, configuration) = try await open()
         let previous = manifest ?? Manifest(abi: configuration.abi)
 
-        let requirements = try await resolutionRequirements(using: service, execution: execution)
+        let requirements = try await resolutionRequirements(
+            prepared: prepared,
+            abi: configuration.abi,
+            using: service,
+            interruption: interruption,
+        )
         let local = try await localRequirements(
             after: change,
             manifest: previous,
             configuration: configuration,
             using: service,
-            execution: execution,
+            interruption: interruption,
         )
 
-        let request = Service.Request.prepare(
-            requirements: requirements,
-            base: configuration.base,
+        func resolvePackages() async throws -> Preparation {
+            let request = Service.Request.prepare(
+                requirements: requirements,
+                base: configuration.base,
+                local: local.ordered,
+                removed: local.removed,
 
-            local: local.ordered,
-            removed: local.removed,
-            installed: previous.packages,
-            fingerprint: previous.fingerprint,
+                installed: previous.packages,
+                fingerprint: previous.fingerprint,
+                update: change.updatesInstalledVersions,
+                replaceFiles: canReplacePackages,
+            )
 
-            update: change.updatesInstalledVersions,
-            replaceFiles: canReplacePackages,
-        )
-        let preparation = try await service.request(request, execution: execution)
-        try execution.checkInterruption()
+            let result = try await service.request(request, interruption: interruption)
+            try interruption.check()
+            return result
+        }
 
         let resolution: Preparation.Resolution?
-        switch preparation {
+        switch try await resolvePackages() {
         case .unchanged:
+            // The wheel set can stay unchanged when local requirements change.
             resolution = nil
+        case let .resolved(packages):
+            resolution = packages
         case .requiresReset:
             return .requiresReset
-        case let .resolved(value):
-            resolution = value
         }
 
         let next = previous.updating(local: local.byName, resolution: resolution)
-        guard next != previous else {
-            return .applied
-        }
-
-        let replacesFiles = !next.hasSameWheels(as: previous)
         try await save(
             next,
-            replacingFiles: replacesFiles ? resolution : nil,
+            replacing: previous,
+            resolution: resolution,
             using: service,
             configuration: configuration,
-            execution: execution,
+            interruption: interruption,
         )
         return .applied
     }
 
     private func resolutionRequirements(
+        prepared: Runtime.ProjectResources?,
+        abi: [String],
         using service: Service,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws -> [String] {
+        if let prepared {
+            guard prepared.abi == abi else {
+                throw Failure("Prepared dependencies target a different Python ABI.")
+            }
+            return prepared.requirements
+        }
+
         guard let projectDirectory else {
             return requirements
         }
 
         let project = try await service.projectRequirements(
             at: projectDirectory,
-            execution: execution,
+            interruption: interruption,
         )
         return project + requirements
     }
@@ -126,7 +140,7 @@ extension Environment {
         manifest: Manifest,
         configuration: Configuration,
         using service: Service,
-        execution: Session.Control,
+        interruption: Interruption,
     ) async throws -> (byName: [String: String], ordered: [String], removed: [String]) {
         var byName = manifest.local
         var order = byName.keys.sorted()
@@ -136,19 +150,22 @@ extension Environment {
         case let .install(requirements):
             let additions = try await service.request(
                 .normalize(requirements),
-                execution: execution,
+                interruption: interruption,
             )
+
             for requirement in additions {
                 if byName.updateValue(requirement.declaration, forKey: requirement.name) == nil {
                     order.append(requirement.name)
                 }
             }
+
         case let .uninstall(packages):
             removed = try await service.request(
                 .names(packages),
-                execution: execution,
+                interruption: interruption,
             )
             byName = try manifest.removingLocalRequirements(removed, base: configuration.base)
+
         case .resolve, .update:
             break
         }
@@ -168,14 +185,18 @@ private extension Environment.Manifest {
             let supplied = base[name] != nil
             let overridesBase = supplied && packages[name] != nil
             guard remaining.removeValue(forKey: name) != nil || overridesBase else {
-                let message = if supplied {
-                    "Package '\(name)' belongs to a supplied source and cannot be uninstalled locally"
-                } else {
-                    "Package '\(name)' is required by the project or another package"
-                }
-                throw Failure(.valueError, message: message)
+                throw Self.removalFailure(for: name, supplied: supplied)
             }
         }
         return remaining
+    }
+
+    private static func removalFailure(for name: String, supplied: Bool) -> Failure {
+        let message = if supplied {
+            "Package '\(name)' belongs to a supplied source and cannot be uninstalled locally"
+        } else {
+            "Package '\(name)' is required by the project or another package"
+        }
+        return Failure(.valueError, message: message)
     }
 }

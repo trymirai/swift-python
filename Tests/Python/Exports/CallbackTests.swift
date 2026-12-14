@@ -2,6 +2,8 @@
 //  Created by Anton Spivak
 //
 
+private import Dispatch
+private import NIOCore
 import Python
 import Synchronization
 import Testing
@@ -78,6 +80,7 @@ func literalCallbackDefaults() async throws {
     assert await host.async_call(1) == [1, None, "default"]
     assert host.sync(1, suffix=None) == [1, None, None]
     assert await host.async_call(1, value=42) == [1, 42, "default"]
+
     for function in (host.sync, host.async_call):
         parameters = inspect.signature(function).parameters
         assert parameters["required"].default is inspect.Parameter.empty
@@ -97,6 +100,34 @@ func literalCallbackDefaults() async throws {
 private enum CallbackInterruption: CaseIterable {
     case cancelBeforeSubmission
     case cancelTask
+
+    func evaluateWait(
+        in session: Python::Session,
+        whenReady entered: ExecutionPause.Signal,
+    ) async throws -> Python::Execution {
+        @Sendable
+        func evaluate() async throws -> Python::Execution {
+            try await session.evaluate("""
+            import asyncio, host
+
+            callback_errors = []
+            asyncio.get_running_loop().set_exception_handler(
+                lambda loop, context: callback_errors.append(context["message"])
+            )
+            await host.wait()
+            """)
+        }
+
+        switch self {
+        case .cancelBeforeSubmission:
+            // Isolate cancellation from the test task that checks the result.
+            let evaluation = Task { try await evaluate() }
+            defer { evaluation.cancel() }
+            return try await evaluation.value
+        case .cancelTask:
+            return try await runUntilInterrupted(whenReady: entered, evaluate)
+        }
+    }
 
     func makeWaitFunction(
         _ wait: @escaping @Sendable () async throws -> Python::Value,
@@ -120,27 +151,18 @@ private enum CallbackInterruption: CaseIterable {
 private func interruptedEvaluationJoinsSwiftCallbacks(
     _ interruption: CallbackInterruption,
 ) async throws {
-    let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    let suspended = AsyncStream<Void>.makeStream()
+    let pause = ExecutionPause()
+    defer { pause.finish() }
 
     let lifecycle = Mutex((started: false, cancelled: false))
-    defer {
-        entered.continuation.finish()
-        suspended.continuation.finish()
-    }
-
-    @Sendable
-    func wait() async throws -> Python::Value {
+    let function = interruption.makeWaitFunction {
         lifecycle.withLock { $0.started = true }
-        entered.continuation.yield(())
         defer { lifecycle.withLock { $0.cancelled = Task.isCancelled } }
 
-        for await _ in suspended.stream {}
+        await pause.suspend()
         try Task.checkCancellation()
         return .none
     }
-
-    let function = interruption.makeWaitFunction(wait)
     let host = Python::Module("host", functions: [function])
     let runtime = try await Python::Runtime()
     let session = try await runtime.session(moduleDefinitions: [host])
@@ -148,28 +170,7 @@ private func interruptedEvaluationJoinsSwiftCallbacks(
 
     try await session.initialize()
 
-    @Sendable
-    func evaluateWait() async throws -> Python::Execution {
-        try await session.evaluate("""
-        import asyncio, host
-
-        callback_errors = []
-        asyncio.get_running_loop().set_exception_handler(
-            lambda loop, context: callback_errors.append(context["message"])
-        )
-        await host.wait()
-        """)
-    }
-
-    let execution: Python::Execution
-    switch interruption {
-    case .cancelBeforeSubmission:
-        let evaluation = Task { try await evaluateWait() }
-        defer { evaluation.cancel() }
-        execution = try await evaluation.value
-    case .cancelTask:
-        execution = try await runUntilInterrupted(whenReady: entered, evaluateWait)
-    }
+    let execution = try await interruption.evaluateWait(in: session, whenReady: pause.entered)
     #expect(execution.end == .stopped)
 
     let observation = lifecycle.withLock { $0 }
@@ -185,13 +186,89 @@ private func interruptedEvaluationJoinsSwiftCallbacks(
 }
 
 @Test(.timeLimit(.minutes(1)))
+func cancellationBeforeSwiftBodyExpiresThePreparedContext() async throws {
+    // Occupy every callback worker until Python has cancelled the queued export.
+    let workers = max(2, System.coreCount)
+    let host = makeQueuedCallbackHost(workers: workers)
+    let session = try await Python::Runtime().session(moduleDefinitions: [host])
+    defer { await session.close() }
+
+    _ = try await session.evaluate("""
+    import asyncio, host
+
+    held = [asyncio.create_task(host.hold()) for _ in range(\(workers))]
+    try:
+        await asyncio.sleep(0)
+        assert host.occupied()
+
+        pending = asyncio.create_task(host.queued())
+        await asyncio.sleep(0)
+        assert host.active()
+
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        assert pending.cancelled()
+        assert not host.active()
+    finally:
+        host.release()
+        assert all(await asyncio.gather(*held))
+    """, scope: 42)
+}
+
+private func makeQueuedCallbackHost(workers: Int) -> Python::Module {
+    let prepared = Mutex<Python::Context?>(nil)
+    let queued = Python::Module.Function("queued", start: { _, context in
+        let saved = copy context
+        prepared.withLock { $0 = saved }
+        return {
+            Issue.record("The cancelled Swift body should never start.")
+            return Python::Value.none
+        }
+    })
+    let active = Python::Module.Function("active", synchronous: { _ in
+        let context = try #require(prepared.withLock { $0 })
+        return .bool(context.scope != nil)
+    })
+
+    let functions = workerFunctions(count: workers) + [queued, active]
+    return Python::Module("host", functions: functions)
+}
+
+private func workerFunctions(count: Int) -> [Python::Module.Function] {
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+
+    @Sendable
+    func holdWorker() -> Python::Value {
+        started.signal()
+        return .bool(release.wait(timeout: .now() + 15) == .success)
+    }
+
+    return [
+        // Keep the worker blocked while Python awaits the coroutine.
+        .init("hold", body: { _ in holdWorker() }),
+        .init("occupied", synchronous: { _ in
+            let deadline = DispatchTime.now() + 10
+            let occupied = (0 ..< count).allSatisfy { _ in
+                started.wait(timeout: deadline) == .success
+            }
+            return .bool(occupied)
+        }),
+        .init("release", synchronous: { _ in
+            for _ in 0 ..< count {
+                release.signal()
+            }
+            return .none
+        }),
+    ]
+}
+
+@Test(.timeLimit(.minutes(1)))
 func cancellingOnePythonAwaitCancelsOnlyItsSwiftCallback() async throws {
-    let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    let suspended = AsyncStream<Void>.makeStream()
+    let pause = ExecutionPause()
     let cancelled = AsyncStream<Void>.makeStream()
     defer {
-        entered.continuation.finish()
-        suspended.continuation.finish()
+        pause.finish()
         cancelled.continuation.finish()
     }
 
@@ -199,22 +276,21 @@ func cancellingOnePythonAwaitCancelsOnlyItsSwiftCallback() async throws {
         "host",
         functions: [
             .init("wait") { _ in
-                entered.continuation.yield(())
                 defer {
                     if Task.isCancelled {
                         cancelled.continuation.finish()
                     }
                 }
-                for await _ in suspended.stream {}
+                await pause.suspend()
                 try Task.checkCancellation()
                 return .none
             },
             .init("started") { _ in
-                _ = await nextSignal(from: entered.stream)
+                _ = await nextSignal(from: pause.entered.stream)
                 return .none
             },
             .init("answer_after_cancel") { _ in
-                for await _ in cancelled.stream {}
+                _ = await nextSignal(from: cancelled.stream)
                 try Task.checkCancellation()
                 return .integer(42)
             },
@@ -226,9 +302,11 @@ func cancellingOnePythonAwaitCancelsOnlyItsSwiftCallback() async throws {
 
     _ = try await session.evaluate("""
     import asyncio, host
+
     waiting = asyncio.create_task(host.wait())
     await host.started()
     answer = asyncio.create_task(host.answer_after_cancel())
+
     waiting.cancel()
     try:
         await waiting
@@ -268,13 +346,15 @@ func swiftCallbacksRunDuringInstallationEnqueueAndImportUpdates() async throws {
     )
     let runtime = try await Python::Runtime()
     let session = try await runtime.session(moduleDefinitions: [host])
+    defer { await session.close() }
+
     let value = try await session.enqueue { context in
         let host = try context.import(module: "host")
         let answer = try host(methodNamed: "read_answer")().decode(as: Int.self)
         return try host.value(forAttribute: "startup_answer").decode(as: Int.self) + answer
     }
     #expect(value == 84)
+
     try await session.replaceImportPaths([])
     _ = try await session.evaluate("import host; assert host.cached_answer == 42")
-    await session.close()
 }

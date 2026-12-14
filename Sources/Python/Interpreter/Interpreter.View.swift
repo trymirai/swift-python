@@ -9,15 +9,30 @@ extension Interpreter {
     @safe
     final class View: @unchecked Sendable {
         private let pointer: OpaquePointer
-        private let key: UInt
 
-        @unsafe
-        init(state: UnsafeMutablePointer<PyThreadState>) throws {
-            guard let pointer = unsafe CPython_NewInterpreterView(state) else {
+        // Set before publication. A surviving reference must not keep its interpreter alive.
+        private weak var storage: Storage?
+
+        static func makeStorage(
+            session: Session?,
+            schedule: @escaping @Sendable () -> Void,
+        ) throws -> Storage {
+            let view = try View()
+            let storage = Storage(
+                key: CPython_InterpreterKey(),
+                view: view,
+                session: session,
+                schedule: schedule,
+            )
+            view.storage = storage
+            return storage
+        }
+
+        private init() throws {
+            guard let pointer = unsafe PyInterpreterView_FromCurrent() else {
                 throw Failure("Unable to retain the Python interpreter view.")
             }
             unsafe self.pointer = pointer
-            key = unsafe CPython_InterpreterKey(state)
         }
 
         deinit {
@@ -33,7 +48,7 @@ extension Interpreter {
             }
             defer { unsafe PyInterpreterGuard_Close(guardPointer) }
 
-            guard let storage = Storage.lookup(key) else {
+            guard let storage else {
                 throw Failure.closed
             }
             return unsafe try body(storage, guardPointer)

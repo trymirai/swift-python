@@ -5,9 +5,9 @@
 internal import libcpython
 internal import SystemPackage
 
-// MARK: - Session.Control.Subprocesses
+// MARK: - Interpreter.Control.Subprocesses
 
-extension Session.Control {
+extension Interpreter.Control {
     // Native synchronization protects process admission and signalling. Only the session
     // executor registers or waits for children, and Control retains the handle until they join.
     @safe
@@ -25,8 +25,14 @@ extension Session.Control {
             unsafe CPython_FreeSubprocesses(handle)
         }
 
-        func hasOpenPipes(in files: Interpreter.FileAccess) -> Bool {
-            unsafe CPython_SubprocessesHaveOpenPipes(handle, files.descriptors)
+        // Joining a live child can block forever if Python has stopped draining its pipe.
+        func checkOpenPipes() throws {
+            if unsafe CPython_SubprocessesHaveOpenPipes(handle) {
+                throw Failure(
+                    "Python returned with a running subprocess and an open PIPE. "
+                        + "Call communicate() or redirect the stream to a file.",
+                )
+            }
         }
 
         func stop() {

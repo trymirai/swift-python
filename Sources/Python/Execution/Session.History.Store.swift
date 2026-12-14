@@ -26,45 +26,20 @@ extension Session.History {
         }
 
         func save(_ source: String, number: Int, destination: Runtime.Path?) async throws {
-            let input: Input
-            if let destination {
-                try await source.write(
-                    toFileAt: destination.file,
-                    options: .newFile(replaceExisting: false, permissions: .ownerReadWrite),
-                )
-                input = .file(destination.file)
-            } else {
-                input = .memory(source)
-            }
+            let input = try await Input(source, destination: destination)
 
             // The source becomes visible in In only after the redirected file is written.
             let expired = state.withLock { state in
                 state.insert(input, number: number, limit: configuration.inputs.limit)
             }
 
-            for file in expired {
-                try await FileSystem.shared.removeItem(at: file)
+            if let expired {
+                try await FileSystem.shared.removeItem(at: expired)
             }
         }
 
         func close() {
-            state.withLock { state in
-                state.isClosed = true
-                state.inputs.removeAll()
-            }
-        }
-
-        private func read(_ number: Int) throws -> String {
-            let input = try state.withLock { state in
-                guard !state.isClosed else {
-                    throw Failure.closed
-                }
-                guard let input = state.inputs[number] else {
-                    throw Failure(.keyError, message: String(number))
-                }
-                return input
-            }
-            return try input.read()
+            state.withLock { $0.close() }
         }
     }
 }
@@ -75,6 +50,19 @@ private extension Session.History.Store {
     enum Input: Sendable {
         case memory(String)
         case file(FilePath)
+
+        init(_ source: String, destination: Runtime.Path?) async throws {
+            guard let destination else {
+                self = .memory(source)
+                return
+            }
+
+            try await source.write(
+                toFileAt: destination.file,
+                options: .newFile(replaceExisting: false, permissions: .ownerReadWrite),
+            )
+            self = .file(destination.file)
+        }
 
         var filePath: FilePath? {
             if case let .file(path) = self {
@@ -105,15 +93,38 @@ private extension Session.History.Store {
 
 private extension Session.History.Store {
     struct State {
-        var number: Int = 0
-        var inputs: [Int: Input] = [:]
+        private var isClosed: Bool = false
+        private var number: Int = 0
 
-        var isClosed: Bool = false
+        private(set) var inputs: [Int: Input] = [:]
 
-        mutating func reserveNumber() throws -> Int {
+        // Reservations may run out of numerical order. The ring follows insertion order,
+        // matching Python's Out even after it wraps.
+        private var order: [Int] = []
+        private var oldest: Int = 0
+
+        var keys: [Int] {
+            guard oldest > 0 else {
+                return order
+            }
+            return Array(order[oldest...] + order[..<oldest])
+        }
+
+        mutating func close() {
+            isClosed = true
+            inputs.removeAll()
+            order.removeAll()
+            oldest = 0
+        }
+
+        private func requireOpen() throws {
             guard !isClosed else {
                 throw Failure.closed
             }
+        }
+
+        mutating func reserveNumber() throws -> Int {
+            try requireOpen()
             guard number < Int.max else {
                 throw Failure("The session exhausted its history numbers.")
             }
@@ -121,17 +132,37 @@ private extension Session.History.Store {
             return number
         }
 
-        mutating func insert(_ input: Input, number: Int, limit: Int) -> [FilePath] {
+        func input(_ number: Int) throws -> Input {
+            try requireOpen()
+            guard let input = inputs[number] else {
+                throw Failure(.keyError, message: String(number))
+            }
+            return input
+        }
+
+        mutating func insert(_ input: Input, number: Int, limit: Int) -> FilePath? {
             inputs[number] = input
-            guard limit > 0, inputs.count > limit else {
-                return []
+
+            // Remove a redirected file only when the last entry using its path expires.
+            guard
+                let expired = appendNumber(number, limit: limit),
+                let file = inputs.removeValue(forKey: expired)?.filePath,
+                !inputs.values.contains(where: { $0.filePath == file })
+            else {
+                return nil
+            }
+            return file
+        }
+
+        private mutating func appendNumber(_ number: Int, limit: Int) -> Int? {
+            guard limit > 0, order.count == limit else {
+                order.append(number)
+                return nil
             }
 
-            let expired = inputs.keys.sorted().prefix(inputs.count - limit)
-            let files = expired.compactMap { inputs.removeValue(forKey: $0)?.filePath }
-
-            let retained = Set(inputs.values.compactMap(\.filePath))
-            return files.filter { !retained.contains($0) }
+            let expired = exchange(&order[oldest], with: number)
+            oldest = (oldest + 1) % limit
+            return expired
         }
     }
 }
@@ -148,14 +179,32 @@ extension Session.History.Store: Object.Callable {
         case "count":
             return try Object(encoding: state.withLock { $0.inputs.count }, in: attachment)
         case "keys":
-            return try Object(encoding: state.withLock { $0.inputs.keys.sorted() }, in: attachment)
+            return try Object(encoding: state.withLock { $0.keys }, in: attachment)
         case "get":
-            return try Object(
-                encoding: read(arguments.tupleItem(at: 1).decode(as: Int.self)),
-                in: attachment,
-            )
+            let number = try arguments.tupleItem(at: 1).decode(as: Int.self)
+            let input = try state.withLock { try $0.input(number) }
+
+            // Redirected inputs can block on disk. Read only after releasing the history lock.
+            return try Object(encoding: input.read(), in: attachment)
         default:
             throw Failure(.valueError, message: "Unknown input history command.")
+        }
+    }
+}
+
+// MARK: - FileDescriptor + Reading
+
+private extension FileDescriptor {
+    func readAllBytes() throws -> [UInt8] {
+        var bytes = [UInt8]()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+
+        while true {
+            let count = try buffer.withUnsafeMutableBytes { try unsafe read(into: $0) }
+            if count == 0 {
+                return bytes
+            }
+            bytes.append(contentsOf: buffer.prefix(count))
         }
     }
 }

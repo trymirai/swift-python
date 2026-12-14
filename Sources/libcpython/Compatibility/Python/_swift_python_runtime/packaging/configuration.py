@@ -19,7 +19,7 @@ from .sources import source_directories
 
 PYTHON_VERSION = Version(sys.version.split()[0])
 MARKER_ENVIRONMENT = default_environment()
-SUPPORTED_TAGS = frozenset(sys_tags())
+TAG_RANK = {tag: rank for rank, tag in enumerate(sys_tags())}
 ABI = [sys.implementation.cache_tag, sys.platform, getattr(sys.implementation, "_multiarch", "")]
 
 _PLATFORM_MARKERS = {
@@ -40,7 +40,6 @@ class Configuration:
     site_packages: str
     installation_prefix: str
     download_suffix: str
-
     index: str
 
     base: dict
@@ -111,7 +110,7 @@ def _check_wheel_tags(distribution: importlib.metadata.Distribution, name: str) 
 
     metadata = email.parser.Parser().parsestr(wheel)
     tags = set().union(*(parse_tag(tag) for tag in metadata.get_all("Tag", [])))
-    if tags and not tags.intersection(SUPPORTED_TAGS):
+    if tags and tags.isdisjoint(TAG_RANK):
         raise ValueError(f"Package {name} has incompatible wheel tags")
 
 

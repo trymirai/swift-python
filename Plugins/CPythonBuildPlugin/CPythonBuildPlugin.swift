@@ -34,15 +34,11 @@ extension CPythonBuildPlugin: BuildToolPlugin {
             "Frozen.c",
             "Resources.c",
             "GetPath.c",
-            "FileIO.c",
             "FileUtils.c",
             "PosixModule.c",
             "PosixSubprocess.c",
-            "Import.c",
             "SocketModule.c",
             "SSLModule.c",
-            "SelectModule.c",
-            "ThreadModule.c",
         ]
 
         let profile = outputDirectory.appending(path: "CPythonBuild-%m.profraw")

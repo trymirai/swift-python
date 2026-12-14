@@ -15,12 +15,13 @@ static _Thread_local LoopInterruption *current_loop;
 static LoopInterruption *
 active_loop(void)
 {
-    if (current_loop != NULL && current_evaluation != NULL &&
-        current_loop->execution == current_evaluation->context &&
-        current_loop->thread == PyThreadState_Get()) {
-        return current_loop;
+    // Nested attachments on one OS thread can belong to different evaluations.
+    if (current_loop == NULL || current_evaluation == NULL ||
+        current_loop->execution != current_evaluation->context ||
+        current_loop->thread != PyThreadState_Get()) {
+        return NULL;
     }
-    return NULL;
+    return current_loop;
 }
 
 PyObject *
@@ -34,6 +35,7 @@ CPython_DriveEventLoop(PyObject *Py_UNUSED(self), PyObject *const *args, Py_ssiz
     LoopInterruption loop = {
         .thread = PyThreadState_Get(),
         .execution = current_evaluation != NULL ? current_evaluation->context : NULL,
+
         .handler = args[0],
     };
 
@@ -41,7 +43,6 @@ CPython_DriveEventLoop(PyObject *Py_UNUSED(self), PyObject *const *args, Py_ssiz
     current_loop = &loop;
 
     PyObject *result = PyObject_Vectorcall(args[1], args + 2, nargs - 2, NULL);
-
     current_loop = previous;
     return result;
 }
@@ -77,7 +78,8 @@ loop_should_interrupt(LoopInterruption *loop)
         return -1;
     }
 
-    // False defers until a context switch. None leaves cancellation to the event loop.
+    // The Python handler returns False to retry on a context switch or None
+    // when the loop is already cancelling tasks. Only True raises immediately.
     loop->deferred = decision == Py_False;
     bool interrupt = decision == Py_True;
     Py_DECREF(decision);
@@ -92,6 +94,7 @@ CPython_CheckEvaluation(void)
         return 0;
     }
 
+    // A deferred interrupt was already claimed by this thread on a previous check.
     LoopInterruption *loop = active_loop();
     bool deferred = loop != NULL && loop->deferred;
     if (!deferred && !evaluation->interrupt(evaluation->context)) {
@@ -110,10 +113,8 @@ CPython_CheckEvaluation(void)
 }
 
 static int
-check_pending_evaluation(void *unused)
+check_pending_evaluation(void *Py_UNUSED(unused))
 {
-    (void)unused;
-
     // The pending call may outlive the evaluation that queued it.
     return CPython_CheckEvaluation();
 }
@@ -125,20 +126,10 @@ CPython_RequestEvaluationInterrupt(PyInterpreterState *interpreter)
 }
 
 PyObject *
-CPython_CallInterruptibly(PyObject *function, PyObject *const *arguments, size_t argument_count,
-                          void *context, bool (*interrupt)(void *context))
+CPython_CallInterruptibly(PyObject *function, PyObject *const *arguments, size_t argument_count)
 {
-    CPython_Evaluation evaluation = {
-        .context = context,
-        .interrupt = interrupt,
-    };
-    CPython_Evaluation *previous = CPython_SetEvaluation(&evaluation);
-
-    PyObject *result = NULL;
-    if (CPython_CheckEvaluation() == 0) {
-        result = PyObject_Vectorcall(function, arguments, argument_count, NULL);
+    if (CPython_CheckEvaluation() != 0) {
+        return NULL;
     }
-
-    CPython_SetEvaluation(previous);
-    return result;
+    return PyObject_Vectorcall(function, arguments, argument_count, NULL);
 }

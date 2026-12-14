@@ -2,18 +2,23 @@
 //  Created by Anton Spivak
 //
 
-internal import libcpython
 import Synchronization
-internal import SystemPackage
 
 // MARK: - Interpreter.Executor
 
 extension Interpreter {
-    // Runs Swift actor jobs on the same OS thread for the lifetime of a session.
+    // Runs Swift actor jobs on the same OS thread for the lifetime of an interpreter.
     final class Executor: SerialExecutor {
         private struct Queue {
             var jobs: [UnownedJob] = []
             var isFinishing: Bool = false
+
+            mutating func append(_ job: UnownedJob) -> Bool {
+                precondition(!isFinishing)
+                let needsWakeup = jobs.isEmpty
+                jobs.append(job)
+                return needsWakeup
+            }
         }
 
         private let queue: Mutex<Queue> = .init(Queue())
@@ -21,25 +26,16 @@ extension Interpreter {
 
         init() throws {
             self.event = try PThread.Event()
-            let context = unsafe Unmanaged.passRetained(self).toOpaque()
-            let status = unsafe CPython_StartThread({ context in
+
+            unsafe try PThread.start(retaining: self) { context in
                 unsafe Interpreter.Executor.enter(context)
-            }, context)
-            if status != 0 {
-                unsafe Unmanaged<Interpreter.Executor>.fromOpaque(context).release()
-                throw Errno(rawValue: status)
             }
         }
 
         func enqueue(_ job: consuming ExecutorJob) {
             let queued = UnownedJob(job)
-            let wake = queue.withLock { queue in
-                precondition(!queue.isFinishing)
-                let wake = queue.jobs.isEmpty
-                queue.jobs.append(queued)
-                return wake
-            }
-            if wake {
+            let needsWakeup = queue.withLock { $0.append(queued) }
+            if needsWakeup {
                 event.signal()
             }
         }
@@ -71,8 +67,11 @@ extension Interpreter {
         private func drain() {
             let executor = unsafe asUnownedSerialExecutor()
             var jobs = [UnownedJob]()
+
             while true {
                 event.wait()
+
+                // Run the detached batch without the lock. New jobs can wake the next pass.
                 let finishing = queue.withLock { queue in
                     swap(&jobs, &queue.jobs)
                     return queue.isFinishing

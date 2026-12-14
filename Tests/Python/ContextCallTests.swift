@@ -58,20 +58,22 @@ func topLevelCallsShareTheirLoopAndIsolateLateCallbacks() async throws {
 
     _ = try await session.evaluate("""
     import asyncio, call_host, sys
+
+    def late():
+        print("late output")
+        sys.stderr.buffer.write(b"late bytes")
+        try:
+            call_host.scope()
+        except RuntimeError:
+            finished.set_result("expired")
+        else:
+            finished.set_result("leaked")
+
     async def work():
         global previous, gate, finished
         previous = asyncio.get_running_loop()
         gate = previous.create_future()
         finished = previous.create_future()
-        def late():
-            print("late output")
-            sys.stderr.buffer.write(b"late bytes")
-            try:
-                call_host.scope()
-            except RuntimeError:
-                finished.set_result("expired")
-            else:
-                finished.set_result("leaked")
         gate.add_done_callback(lambda _: previous.call_later(0, late))
         return 42
     """)
@@ -95,11 +97,14 @@ func cancellingAnEvaluationOnlyCancelsItsOwnPythonTasks() async throws {
     _ = try await session.evaluate("""
     import asyncio
     gate = asyncio.get_running_loop().create_future()
+
     async def read_gate():
         return await gate
+
     previous = asyncio.create_task(read_gate())
     await asyncio.sleep(0)
     """)
+
     let stopped = try await runUntilInterrupted(
         """
         current = asyncio.create_task(asyncio.sleep(60))
@@ -126,13 +131,22 @@ func asyncContextCallsKeepConcurrentRequestsAndScopesSeparate() async throws {
         modules: [ContextCallHost.self],
     )
     defer { await session.close() }
+
+    @Sendable
+    func checkNestedCall(_ value: Int) async throws {
+        let result = try await callPythonFunction(
+            "nested",
+            in: session,
+            arguments: [value],
+            as: Int.self,
+            scope: value,
+        )
+        #expect(result == value * 2 + 2)
+    }
+
     try await withThrowingTaskGroup(of: Void.self) { group in
         for value in 0 ..< 16 {
-            group.addTask {
-                let function = try await session.get("nested", as: Python::Reference.self)
-                let result: Int = try await session.call(function, arguments: [value], scope: value)
-                #expect(result == value * 2 + 2)
-            }
+            group.addTask { try await checkNestedCall(value) }
         }
         try await group.waitForAll()
     }
@@ -141,26 +155,12 @@ func asyncContextCallsKeepConcurrentRequestsAndScopesSeparate() async throws {
 @MainActor
 @Test(.timeLimit(.minutes(1)))
 func asyncContextCallSuspendsTheSwiftCaller() async throws {
-    let (entered, signal) = AsyncStream<Void>.makeStream()
-    let (released, gate) = AsyncStream<Void>.makeStream()
-    defer {
-        signal.finish()
-        gate.finish()
-    }
-    let host = Python::Module(
-        "suspension_host",
-        functions: [
-            .init("pause") { _ in
-                signal.finish()
-                for await _ in released {}
-                try Task.checkCancellation()
-                return .none
-            },
-        ],
-    )
+    let pause = ExecutionPause()
+    let host = pause.module(named: "suspension_host", function: "pause")
     let session = try await Python::Runtime().session(
         .source("""
         import suspension_host
+
         async def run():
             await suspension_host.pause()
             return 42
@@ -168,13 +168,14 @@ func asyncContextCallSuspendsTheSwiftCaller() async throws {
         moduleDefinitions: [host],
     )
     defer { await session.close() }
-    let pending = Task { @MainActor in
+
+    let pending = try await pause.runUntilPaused { @MainActor in
         try await callPythonFunction("run", in: session, as: Int.self)
     }
     defer { pending.cancel() }
-    for await _ in entered {}
+
     MainActor.preconditionIsolated()
-    gate.finish()
+    pause.resume()
     #expect(try await pending.value == 42)
 }
 
@@ -195,98 +196,107 @@ func asyncContextCallCancellationJoinsPythonAndSwift(
     _ name: String,
     repetitions: Int,
 ) async throws {
-    let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    defer { entered.continuation.finish() }
-    let cancelled = Mutex(0)
-    let host = Python::Module(
-        "wait_host",
-        functions: [
-            .init(
-                "entered",
-                synchronous: { _ in
-                    entered.continuation.yield(())
-                    return .none
-                },
-            ),
-            .init("wait") { _ in
-                defer {
-                    if Task.isCancelled {
-                        cancelled.withLock { $0 += 1 }
-                    }
-                }
-                entered.continuation.yield(())
-                try await Task.sleep(for: .seconds(60))
-                return .none
-            },
-        ],
-    )
+    let host = CancellationHost()
+    defer { host.entered.continuation.finish() }
+
     let session = try await Python::Runtime().session(
         .source(cancellationSource),
-        moduleDefinitions: [host],
+        moduleDefinitions: [host.module],
     )
     defer { await session.close() }
 
     let function = try await session.get(name, as: Python::Reference.self)
-    var signals = entered.stream.makeAsyncIterator()
+    var signals = host.entered.stream.makeAsyncIterator()
+
     for iteration in 1 ... repetitions {
         let pending = Task { try await session.call(function, as: Int.self) }
         defer { pending.cancel() }
+
         _ = try #require(await signals.next())
         pending.cancel()
         await #expect(throws: CancellationError.self) { try await pending.value }
 
         let cleaned = try await session.get("cleaned", as: Int.self)
         try #require(cleaned == iteration)
+
         if name.hasPrefix("wait") {
-            let finishedCallbacks = cancelled.withLock { $0 }
-            try #require(finishedCallbacks == iteration)
+            try #require(host.cancelledCount == iteration)
         }
     }
-    #expect(try await session.evaluate("42").output.stdout == "42\n")
+
+    try await expectStdout("42\n", from: "42", in: session)
 }
 
 @Test(.timeLimit(.minutes(1)))
 func asyncContextCallsPreserveResetBetweenQueueTurns() async throws {
-    let (started, signal) = AsyncStream<Void>.makeStream()
-    let (resume, gate) = AsyncStream<Void>.makeStream()
     let session = try await Python::Runtime().session(.source(contextCallSource))
-    defer {
-        signal.finish()
-        gate.finish()
-        await session.close()
-    }
-    let pending = Task {
+    defer { await session.close() }
+
+    let pause = ExecutionPause()
+    let pending = try await pause.runUntilPaused {
         let function = try await session.get("async_call", as: Python::Reference.self)
         #expect(try await session.call(function, arguments: [40], as: Int.self) == 42)
-        signal.finish()
-        for await _ in resume {}
+        await pause.suspend()
         return try await session.call(function, arguments: [40], as: Int.self)
     }
     defer { pending.cancel() }
-    for await _ in started {}
+
     try await session.reset()
-    gate.finish()
+    pause.resume()
+
     try await expectPythonFailure(.exception(.referenceError)) { _ = try await pending.value }
-    #expect(try await session.evaluate("42").output.stdout == "42\n")
+    try await expectStdout("42\n", from: "42", in: session)
 }
+
+// MARK: - Errors and result ownership
 
 @Test(.timeLimit(.minutes(1)), arguments: ["fail_sync", "fail_async"])
 func sessionCallsPreservePythonExceptionTypes(_ name: String) async throws {
     let session = try await Python::Runtime().session(.source(contextCallSource))
     defer { await session.close() }
+
     let error = try await expectPythonFailure(.exception(.init(rawValue: "CallError"))) {
         _ = try await callPythonFunction(name, in: session, as: Int.self)
     }
     #expect(error.message == "from call")
 }
 
+@Test(arguments: [false, true])
+func escapedPythonExceptionsKeepTracebacks(invokeDirectly: Bool) async throws {
+    let session = try await Python::Runtime().session()
+    defer { await session.close() }
+
+    _ = try await session.evaluate(
+        "def broken(): raise ValueError('wrong value')",
+        filename: "trace.py",
+    )
+    let function: Python::Reference = try await session.get("broken")
+
+    let error = try await expectPythonFailure(.exception(.valueError)) {
+        if invokeDirectly {
+            _ = try await session.enqueue { context in
+                try context.object(function)().decode(as: Int.self)
+            }
+        } else {
+            _ = try await session.call(function, as: Int.self)
+        }
+    }
+
+    #expect(error.message == "wrong value")
+    let traceback = try #require(error.traceback)
+    #expect(traceback.contains("trace.py"))
+    #expect(traceback.contains("broken"))
+}
+
 @Test
 func sessionCallsDecodeOwnedResults() async throws {
     let session = try await Python::Runtime().session(.source(contextCallSource))
     defer { await session.close() }
+
     await #expect(throws: Python::Failure.self) {
         try await callPythonFunction("sync", in: session, arguments: [40], as: String.self)
     }
+
     let result = try await callPythonFunction(
         "async_call",
         in: session,
@@ -305,6 +315,7 @@ func asyncContextCallsCancelBeforeSubmissionAndRejectForeignReferences() async t
         await first.close()
         await second.close()
     }
+
     let foreign = try await second.get("sync", as: Python::Reference.self)
     try await expectPythonFailure(.exception(.referenceError)) {
         _ = try await first.call(foreign, arguments: [40], as: Int.self)
@@ -322,9 +333,10 @@ func asyncContextCallsCancelBeforeSubmissionAndRejectForeignReferences() async t
 #if os(macOS) || os(Linux) || targetEnvironment(macCatalyst)
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 func asyncContextCallsJoinSubprocessCleanup(_ fail: Bool) async throws {
-    let runtime = try await Python::Runtime(options: [.subprocesses])
+    let runtime = try await Python::Runtime()
     let session = try await runtime.session(.source("""
     import subprocess
+
     def run(fail):
         global child, child_pid
         child = subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -334,6 +346,7 @@ func asyncContextCallsJoinSubprocessCleanup(_ fail: Bool) async throws {
         return 42
     """))
     defer { await session.close() }
+
     let error = try await #require(throws: (any Swift::Error).self) {
         try await callPythonFunction("run", in: session, arguments: [fail], as: Int.self)
     }
@@ -342,13 +355,52 @@ func asyncContextCallsJoinSubprocessCleanup(_ fail: Bool) async throws {
     } else {
         #expect(String(describing: error).contains("open PIPE"))
     }
+
     let pid = try await session.get("child_pid", as: Int32.self)
+    expectProcessExited(pid)
+}
+
+func expectProcessExited(_ pid: Int32, sourceLocation: SourceLocation = #_sourceLocation) {
     let status = kill(pid, 0)
     let failure = errno
-    #expect(status == -1)
-    #expect(failure == ESRCH)
+    #expect(status == -1, sourceLocation: sourceLocation)
+    #expect(failure == ESRCH, sourceLocation: sourceLocation)
 }
 #endif
+
+// MARK: - CancellationHost
+
+private final class CancellationHost: Sendable {
+    let entered: ExecutionPause.Signal = AsyncStream
+        .makeStream(bufferingPolicy: .bufferingNewest(1))
+    private let cancelled: Mutex<Int> = .init(0)
+
+    var cancelledCount: Int {
+        cancelled.withLock { $0 }
+    }
+
+    var module: Python::Module {
+        let signal = Python::Module.Function("entered", synchronous: { [self] _ in
+            entered.continuation.yield(())
+            return .none
+        })
+        let wait = Python::Module.Function("wait") { [self] _ in
+            try await waitForCancellation()
+            return .none
+        }
+        return Python::Module("wait_host", functions: [signal, wait])
+    }
+
+    private func waitForCancellation() async throws {
+        defer {
+            if Task.isCancelled {
+                cancelled.withLock { $0 += 1 }
+            }
+        }
+        entered.continuation.yield(())
+        try await Task.sleep(for: .seconds(60))
+    }
+}
 
 // MARK: - ContextCallOwnedResult
 
@@ -366,10 +418,83 @@ func callPythonFunction<Result: Python::Decodable & Sendable & ~Copyable>(
     arguments: [any Python::Encodable & Sendable] = [],
     keywords: [(String, any Python::Encodable & Sendable)] = [],
     as type: Result.Type,
+    scope: any Sendable? = nil,
 ) async throws -> Result {
     let function = try await session.get(name, as: Python::Reference.self)
-    return try await session.call(function, arguments: arguments, keywords: keywords, as: type)
+    return try await session.call(
+        function,
+        arguments: arguments,
+        keywords: keywords,
+        as: type,
+        scope: scope,
+    )
 }
+
+// MARK: - ExecutionPause
+
+// A single suspension point shared by the test and the operation it controls.
+struct ExecutionPause: Sendable {
+    typealias Signal = (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)
+
+    let entered: Signal = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private let release: Signal = AsyncStream.makeStream()
+
+    func module(named name: String = "host", function: String = "wait") -> Python::Module {
+        let wait = Python::Module.Function(function) { _ in
+            await suspend()
+            try Task.checkCancellation()
+            return .none
+        }
+        return Python::Module(name, functions: [wait])
+    }
+
+    func suspend() async {
+        entered.continuation.yield(())
+        _ = await nextSignal(from: release.stream)
+    }
+
+    func runUntilPaused<Value: Sendable>(
+        sourceLocation: SourceLocation = #_sourceLocation,
+        _ operation: @escaping @Sendable () async throws -> Value,
+    ) async throws -> Task<Value, any Swift::Error> {
+        let task = Task {
+            defer { finish() }
+            return try await operation()
+        }
+
+        do {
+            _ = try await #require(nextSignal(from: entered.stream), sourceLocation: sourceLocation)
+            return task
+        } catch {
+            task.cancel()
+            throw error
+        }
+    }
+
+    func resume() {
+        release.continuation.finish()
+    }
+
+    // If the operation throws before reaching the pause, wake the waiting test too.
+    func finish() {
+        entered.continuation.finish()
+        resume()
+    }
+}
+
+func expectQueuedCancellation(
+    sourceLocation: SourceLocation = #_sourceLocation,
+    _ operation: @escaping @Sendable () async throws -> Python::Execution,
+) async {
+    // Submit the evaluation before cancelling so it has to leave the queue.
+    let queued = Task.immediate { try await operation() }
+    queued.cancel()
+    await #expect(throws: CancellationError.self, sourceLocation: sourceLocation) {
+        try await queued.value
+    }
+}
+
+// MARK: - Python call fixtures
 
 private let cancellationSource = """
 import asyncio, wait_host
@@ -444,6 +569,7 @@ async def async_call(value, *, delta=2):
 class Awaitable:
     def __init__(self, value):
         self.value = value
+
     def __await__(self):
         async def resolve():
             await asyncio.sleep(0)

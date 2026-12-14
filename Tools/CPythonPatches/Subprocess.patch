@@ -1,0 +1,142 @@
+--- a/FileUtils.c
++++ b/FileUtils.c
+@@ -1,4 +1,7 @@
+ #include "Python.h"
++#ifdef __linux__
++#  include "interpreter.h"
++#endif
+ #include "pycore_fileutils.h"     // fileutils definitions
+ #include "pycore_runtime.h"       // _PyRuntime
+ #include "pycore_pystate.h"       // _Py_AssertHoldsTstate()
+@@ -2125,6 +2128,8 @@
+                 errno = EAGAIN;
+                 c /= 2;
+             } while (c > 0);
++#elif defined(__linux__)
++            n = CPython_WriteFileDescriptor(fd, buf, count);
+ #else
+             n = write(fd, buf, count);
+ #endif
+@@ -2151,6 +2156,8 @@
+                 errno = EAGAIN;
+                 c /= 2;
+             } while (c > 0);
++#elif defined(__linux__)
++            n = CPython_WriteFileDescriptor(fd, buf, count);
+ #else
+             n = write(fd, buf, count);
+ #endif
+--- a/PosixModule.c
++++ b/PosixModule.c
+@@ -1,3 +1,6 @@
++#include "Modules/posixmodule-compat.h"
++#include "interpreter.h"
++
+ /* POSIX module implementation */
+
+ /* This file is also used for Windows NT/MS-Win.  In that case the
+@@ -10773,7 +10776,7 @@
+
+     do {
+         Py_BEGIN_ALLOW_THREADS
+-        res = waitpid(pid, &status, options);
++        res = CPython_WaitSubprocess(pid, &WAIT_STATUS_INT(status), options);
+         Py_END_ALLOW_THREADS
+     } while (res < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+     if (res < 0)
+@@ -12932,6 +12935,15 @@
+         return PyErr_SetFromErrno(PyExc_OSError);
+     }
+ #endif /* !MS_WINDOWS */
++#ifdef F_SETNOSIGPIPE
++    // A broken Python pipe must not terminate the embedding application.
++    if (fcntl(fds[1], F_SETNOSIGPIPE, 1) < 0) {
++        PyErr_SetFromErrno(PyExc_OSError);
++        close(fds[0]);
++        close(fds[1]);
++        return NULL;
++    }
++#endif
+     return Py_BuildValue("(ii)", fds[0], fds[1]);
+ }
+ #endif  /* HAVE_PIPE */
+--- a/PosixSubprocess.c
++++ b/PosixSubprocess.c
+@@ -1,9 +1,11 @@
++#ifdef SWIFT_PYTHON_PROCESS_MODULES
+ /* Authors: Gregory P. Smith & Jeffrey Yasskin */
+ #ifndef Py_BUILD_CORE_BUILTIN
+ #  define Py_BUILD_CORE_MODULE 1
+ #endif
+
+ #include "Python.h"
++#include "interpreter.h"
+ #include "pycore_fileutils.h"     // _Py_set_inheritable_async_safe()
+ #include "pycore_interp.h"        // _PyInterpreterState_GetFinalizing()
+ #include "pycore_pystate.h"       // _PyInterpreterState_GET()
+@@ -1023,6 +1025,7 @@
+                           PyObject *preexec_fn)
+ /*[clinic end generated code: output=288464dc56e373c7 input=5e56eac3e036e349]*/
+ {
++    CPython_Subprocess *managed = NULL;
+     PyObject *converted_args = NULL, *fast_args = NULL;
+     PyObject *preexec_fn_args_tuple = NULL;
+     gid_t *extra_groups = NULL;
+@@ -1227,6 +1230,22 @@
+         goto cleanup;
+     }
+
++    if (CPython_CurrentSubprocesses() != NULL) {
++#ifdef F_SETNOSIGPIPE
++        // The child owns the write ends of its automatically created output pipes.
++        if ((c2pread >= 0 && fcntl(c2pwrite, F_SETNOSIGPIPE, 0) < 0) ||
++            (errread >= 0 && fcntl(errwrite, F_SETNOSIGPIPE, 0) < 0)) {
++            PyErr_SetFromErrno(PyExc_OSError);
++            goto cleanup;
++        }
++#endif
++
++        managed = CPython_PrepareSubprocess(p2cwrite, c2pread, errread, call_setsid, &pgid_to_set);
++        if (managed == NULL) {
++            goto cleanup;
++        }
++    }
++
+     /* This must be the last thing done before fork() because we do not
+      * want to call PyOS_BeforeFork() if there is any chance of another
+      * error leading to the cleanup: code without calling fork(). */
+@@ -1300,6 +1319,9 @@
+         PyOS_AfterFork_Parent();
+
+ cleanup:
++    if (managed != NULL) {
++        CPython_RegisterSubprocess(managed, pid);
++    }
+     if (c_fds_to_keep != NULL) {
+         PyMem_Free(c_fds_to_keep);
+     }
+@@ -1361,3 +1383,4 @@
+ {
+     return PyModuleDef_Init(&_posixsubprocessmodule);
+ }
++#endif
+--- a/subprocess.py
++++ b/subprocess.py
+@@ -76,6 +76,9 @@
+
+ # some platforms do not support subprocesses
+ _can_fork_exec = sys.platform not in {"emscripten", "wasi", "ios", "tvos", "watchos"}
++# Swift Python bundles the native process module for Mac Catalyst.
++if sys.platform == "ios" and getattr(sys.implementation, "_multiarch", "").endswith("-macabi"):
++    _can_fork_exec = True
+
+ if _mswindows:
+     import _winapi
+@@ -926,7 +929,8 @@
+
+ # These are primarily fail-safe knobs for negatives. A True value does not
+ # guarantee the given libc/syscall API will be used.
+-_USE_POSIX_SPAWN = _use_posix_spawn()
++# Register Popen children in _posixsubprocess for cancellation and joining.
++_USE_POSIX_SPAWN = False
+ _HAVE_POSIX_SPAWN_CLOSEFROM = hasattr(os, 'POSIX_SPAWN_CLOSEFROM')

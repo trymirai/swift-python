@@ -4,26 +4,35 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+typedef struct {
+    int fd;
+
+    dev_t device;
+    ino_t inode;
+} Pipe;
+
 struct CPython_Subprocess {
     pid_t pid;
-    uint64_t pipes[3];
-
     CPython_Subprocess *next;
+
+    // Python owns the parent ends of Popen's pipes and may close them at any time.
+    Pipe input;
+    Pipe output;
+    Pipe error;
 };
 
-// The interpreter thread admits and reaps children. Interruption threads only
-// signal them under the lock while the interpreter can be blocked in read or waitid.
+// Only the interpreter thread changes the list. An interrupting thread can
+// signal children under the lock while the interpreter blocks in read or waitid.
 struct CPython_Subprocesses {
     pthread_mutex_t lock;
 
     CPython_Subprocess *children;
     bool stopping;
 };
-
-static _Thread_local CPython_Subprocesses *current;
 
 CPython_Subprocesses *
 CPython_NewSubprocesses(void)
@@ -36,22 +45,30 @@ CPython_NewSubprocesses(void)
     return scope;
 }
 
-void
-CPython_SetSubprocesses(CPython_Subprocesses *scope)
+static inline Pipe
+observe_pipe(int fd)
 {
-    current = scope;
+    struct stat info;
+    if (fd < 0 || fstat(fd, &info) != 0 || !S_ISFIFO(info.st_mode)) {
+        return (Pipe){.fd = -1};
+    }
+    return (Pipe){fd, info.st_dev, info.st_ino};
 }
 
-CPython_Subprocesses *
-CPython_CurrentSubprocesses(void)
+static inline bool
+pipe_is_open(const Pipe *pipe)
 {
-    return current;
+    // A later open may have reused the descriptor number.
+    struct stat info;
+    return pipe->fd >= 0 && fstat(pipe->fd, &info) == 0 &&
+           info.st_dev == pipe->device && info.st_ino == pipe->inode;
 }
 
-bool
-CPython_AllowsSubprocesses(void)
+static inline bool
+child_has_open_pipe(const CPython_Subprocess *child)
 {
-    return current != NULL && CPython_HasOperationAccess();
+    return pipe_is_open(&child->input) || pipe_is_open(&child->output) ||
+           pipe_is_open(&child->error);
 }
 
 static inline bool
@@ -63,12 +80,34 @@ subprocesses_are_stopping(CPython_Subprocesses *scope)
     return stopping;
 }
 
-static void
+static int
+peek_child(pid_t pid, int options, siginfo_t *info)
+{
+    // Keep the leader's PID reserved until the final group signal and reap.
+    *info = (siginfo_t){0};
+    return waitid(P_PID, (id_t)pid, info, WEXITED | WNOWAIT | options);
+}
+
+static inline void
 stop_child(pid_t pid)
 {
-    // The child may still be setting up its group when Stop wins the launch race.
+    // A native wait outside Popen may already have reaped this child.
+    siginfo_t info;
+    if (peek_child(pid, WNOHANG, &info) < 0 && errno == ECHILD) {
+        return;
+    }
+
+    // Cancellation can arrive before the child establishes its process group.
     (void)kill(pid, SIGKILL);
     (void)kill(-pid, SIGKILL);
+}
+
+static inline void
+stop_children_locked(CPython_Subprocesses *scope)
+{
+    for (CPython_Subprocess *child = scope->children; child != NULL; child = child->next) {
+        stop_child(child->pid);
+    }
 }
 
 void
@@ -77,24 +116,21 @@ CPython_StopSubprocesses(CPython_Subprocesses *scope)
     pthread_mutex_lock(&scope->lock);
     if (!scope->stopping) {
         scope->stopping = true;
-        for (CPython_Subprocess *child = scope->children; child != NULL; child = child->next) {
-            stop_child(child->pid);
-        }
+        stop_children_locked(scope);
     }
     pthread_mutex_unlock(&scope->lock);
 }
 
 CPython_Subprocess *
-CPython_PrepareSubprocess(int input, int output, int error)
+CPython_PrepareSubprocess(int input, int output, int error, bool new_session, pid_t *group)
 {
-    if (!CPython_AllowsSubprocesses()) {
-        CPython_UnsupportedNativeOperation();
+    if (subprocesses_are_stopping(CPython_CurrentSubprocesses())) {
+        CPython_RaiseKeyboardInterrupt();
         return NULL;
     }
 
-    if (subprocesses_are_stopping(current)) {
-        CPython_RaiseKeyboardInterrupt();
-        return NULL;
+    if (!new_session && *group < 0) {
+        *group = 0;
     }
 
     // Allocate before spawning so a successful fork always has an owner.
@@ -104,9 +140,9 @@ CPython_PrepareSubprocess(int input, int output, int error)
         return NULL;
     }
 
-    child->pipes[0] = CPython_PipeIdentity(input);
-    child->pipes[1] = CPython_PipeIdentity(output);
-    child->pipes[2] = CPython_PipeIdentity(error);
+    child->input = observe_pipe(input);
+    child->output = observe_pipe(output);
+    child->error = observe_pipe(error);
     return child;
 }
 
@@ -118,18 +154,23 @@ CPython_RegisterSubprocess(CPython_Subprocess *child, pid_t pid)
         return;
     }
 
-    pthread_mutex_lock(&current->lock);
     child->pid = pid;
-    child->next = current->children;
-    current->children = child;
-    if (current->stopping) {
+    CPython_Subprocesses *scope = CPython_CurrentSubprocesses();
+
+    pthread_mutex_lock(&scope->lock);
+    child->next = scope->children;
+    scope->children = child;
+
+    // Stop can race with the spawn between preparation and registration.
+    if (scope->stopping) {
         stop_child(pid);
     }
-    pthread_mutex_unlock(&current->lock);
+    pthread_mutex_unlock(&scope->lock);
 }
 
+// Return the link so reaping can unlink the child without a second traversal.
 static CPython_Subprocess **
-find_child(CPython_Subprocesses *scope, pid_t pid)
+find_child_locked(CPython_Subprocesses *scope, pid_t pid)
 {
     CPython_Subprocess **entry = &scope->children;
     while (*entry != NULL && (*entry)->pid != pid) {
@@ -138,57 +179,48 @@ find_child(CPython_Subprocesses *scope, pid_t pid)
     return entry;
 }
 
-static void
-remove_child(CPython_Subprocess **entry)
+static inline bool
+manages_child(CPython_Subprocesses *scope, pid_t pid)
 {
+    pthread_mutex_lock(&scope->lock);
+    bool managed = *find_child_locked(scope, pid) != NULL;
+    pthread_mutex_unlock(&scope->lock);
+    return managed;
+}
+
+static void
+remove_child_locked(CPython_Subprocesses *scope, pid_t pid)
+{
+    CPython_Subprocess **entry = find_child_locked(scope, pid);
     CPython_Subprocess *child = *entry;
-    *entry = child->next;
-    free(child);
+    if (child != NULL) {
+        *entry = child->next;
+        free(child);
+    }
 }
 
 static void
 forget_child(CPython_Subprocesses *scope, pid_t pid)
 {
     pthread_mutex_lock(&scope->lock);
-    remove_child(find_child(scope, pid));
+    remove_child_locked(scope, pid);
     pthread_mutex_unlock(&scope->lock);
-}
-
-int
-CPython_SignalSubprocess(pid_t pid, int signal)
-{
-    if (current == NULL) {
-        errno = EPERM;
-        return -1;
-    }
-
-    pthread_mutex_lock(&current->lock);
-    bool owned = *find_child(current, pid) != NULL;
-    int result = owned ? kill(pid, signal) : -1;
-    int error = owned ? errno : EPERM;
-    pthread_mutex_unlock(&current->lock);
-    errno = error;
-    return result;
-}
-
-static int
-peek_child(pid_t pid, int options, siginfo_t *info)
-{
-    *info = (siginfo_t){0};
-    return waitid(P_PID, (id_t)pid, info, WEXITED | WNOWAIT | options);
 }
 
 static pid_t
 reap_exited_child(CPython_Subprocesses *scope, pid_t pid, int *status)
 {
+    // Hold the lock until the PID is removed from the interruption thread's list.
     pthread_mutex_lock(&scope->lock);
     (void)kill(-pid, SIGKILL);
     pid_t result = waitpid(pid, status, WNOHANG);
     int error = errno;
+
     if (result > 0 || (result < 0 && error == ECHILD)) {
-        remove_child(find_child(scope, pid));
+        remove_child_locked(scope, pid);
     }
     pthread_mutex_unlock(&scope->lock);
+
     errno = error;
     return result;
 }
@@ -196,8 +228,7 @@ reap_exited_child(CPython_Subprocesses *scope, pid_t pid, int *status)
 static pid_t
 wait_for_child(CPython_Subprocesses *scope, pid_t pid, int *status, int options)
 {
-    // WNOWAIT holds the leader's PID until the final group signal and reap.
-    // Waiting here leaves the lock available to the interruption thread.
+    // Leave the lock available to the interruption thread while waiting.
     siginfo_t info;
     if (peek_child(pid, options, &info) < 0) {
         int error = errno;
@@ -214,15 +245,17 @@ wait_for_child(CPython_Subprocesses *scope, pid_t pid, int *status, int options)
 pid_t
 CPython_WaitSubprocess(pid_t pid, int *status, int options)
 {
-    if ((options & ~WNOHANG) != 0) {
-        errno = EINVAL;
-        return -1;
+    CPython_Subprocesses *scope = CPython_CurrentSubprocesses();
+    // Only a wait for one child's exit can use the two-step waitid/waitpid path.
+    if (scope != NULL && pid > 0 && (options & ~WNOHANG) == 0 && manages_child(scope, pid)) {
+        return wait_for_child(scope, pid, status, options);
     }
-    if (current == NULL || *find_child(current, pid) == NULL) {
-        errno = EPERM;
-        return -1;
+
+    pid_t result = waitpid(pid, status, options);
+    if (scope != NULL && result > 0 && (WIFEXITED(*status) || WIFSIGNALED(*status))) {
+        forget_child(scope, result);
     }
-    return wait_for_child(current, pid, status, options);
+    return result;
 }
 
 static bool
@@ -236,22 +269,11 @@ child_is_running(pid_t pid)
     return result == 0 && info.si_pid == 0;
 }
 
-static inline bool
-child_has_open_pipe(const CPython_Subprocess *child, const CPython_Files *files)
-{
-    for (size_t i = 0; i < 3; ++i) {
-        if (CPython_HasOpenPipe(files, child->pipes[i])) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool
-CPython_SubprocessesHaveOpenPipes(CPython_Subprocesses *scope, const CPython_Files *files)
+CPython_SubprocessesHaveOpenPipes(CPython_Subprocesses *scope)
 {
     for (CPython_Subprocess *child = scope->children; child != NULL; child = child->next) {
-        if (child_has_open_pipe(child, files) && child_is_running(child->pid)) {
+        if (child_has_open_pipe(child) && child_is_running(child->pid)) {
             return true;
         }
     }
@@ -261,7 +283,7 @@ CPython_SubprocessesHaveOpenPipes(CPython_Subprocesses *scope, const CPython_Fil
 static void
 reap_stopped_child(CPython_Subprocesses *scope, pid_t pid)
 {
-    // Stop is idempotent now, so it cannot signal the PID released by this fallback reap.
+    // The scope is already stopping, so no later stop can signal a reused PID.
     int status;
     pid_t result;
     do {
@@ -270,31 +292,38 @@ reap_stopped_child(CPython_Subprocesses *scope, pid_t pid)
     forget_child(scope, pid);
 }
 
+static int
+join_child(CPython_Subprocesses *scope, pid_t pid)
+{
+    int status;
+    pid_t result;
+    do {
+        result = wait_for_child(scope, pid, &status, 0);
+    } while (result < 0 && errno == EINTR);
+
+    // Other wait APIs can reap a Popen child before the execution ends.
+    if (result >= 0 || errno == ECHILD) {
+        return 0;
+    }
+
+    int error = errno;
+    CPython_StopSubprocesses(scope);
+    reap_stopped_child(scope, pid);
+    return error;
+}
+
 int
 CPython_JoinSubprocesses(CPython_Subprocesses *scope)
 {
-    int error = 0;
+    // A failed wait still leaves us responsible for the remaining children.
+    int first_error = 0;
     while (scope->children != NULL) {
-        pid_t pid = scope->children->pid;
-        int status;
-        pid_t result;
-        do {
-            result = wait_for_child(scope, pid, &status, 0);
-        } while (result < 0 && errno == EINTR);
-        if (result >= 0) {
-            continue;
-        }
-
-        int failure = errno;
-        if (error == 0) {
-            error = failure;
-        }
-        CPython_StopSubprocesses(scope);
-        if (failure != ECHILD) {
-            reap_stopped_child(scope, pid);
+        int error = join_child(scope, scope->children->pid);
+        if (first_error == 0) {
+            first_error = error;
         }
     }
-    return error;
+    return first_error;
 }
 
 void
@@ -302,6 +331,7 @@ CPython_FreeSubprocesses(CPython_Subprocesses *scope)
 {
     CPython_StopSubprocesses(scope);
     (void)CPython_JoinSubprocesses(scope);
+
     pthread_mutex_destroy(&scope->lock);
     free(scope);
 }

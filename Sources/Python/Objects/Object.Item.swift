@@ -5,10 +5,10 @@
 internal import libcpython
 
 extension Object {
-    /// A scoped lookup into a Python container. Namespace names report NameError.
     @safe
     struct Item: ~Copyable, ~Escapable {
         enum Key {
+            // A missing name raises NameError. A missing dictionary key raises KeyError.
             case name(String)
             case string(String)
             case index(Int)
@@ -17,35 +17,45 @@ extension Object {
         private let container: UnsafeMutablePointer<PyObject>
         private let key: Key
 
-        private let depth: Int
-
         @_lifetime(borrow owner)
         @unsafe
         init<Owner: ~Copyable & ~Escapable>(
             container: UnsafeMutablePointer<PyObject>,
             key: Key,
-            depth: Int = 0,
             in owner: borrowing Owner,
         ) {
             unsafe self.container = container
             self.key = key
-            self.depth = depth
         }
 
         borrowing func get<T: Decodable & ~Copyable>(as type: T.Type = T.self) throws -> T {
             let value = unsafe try Object(owned: newReference(), in: self)
-            let decoder = unsafe Decoder(value.pointer, depth: depth, in: value)
-            return try decoder.decode(type)
+            return try value.decode(as: type)
         }
 
-        /// The caller owns the reference returned by PyObject_GetItem.
+        // A decoder can mutate the container, so it needs its own reference to the item.
         @unsafe
         borrowing func newReference() throws -> UnsafeMutablePointer<PyObject> {
-            let key = try checkedKey()
-            guard let value = unsafe PyObject_GetItem(container, key.pointer) else {
+            _ = try Interpreter.Storage.requireCurrent()
+
+            guard let value = unsafe try lookup() else {
                 throw missing()
             }
             return unsafe value
+        }
+
+        @unsafe
+        private borrowing func lookup() throws -> UnsafeMutablePointer<PyObject>? {
+            // Only exact lists and tuples bypass the Python mapping protocol.
+            if
+                case let .index(index) = key,
+                unsafe CPython_ValueTypeOf(container) == CPython_ValueSequence
+            {
+                return unsafe PySequence_GetItem(container, index)
+            }
+
+            let key = try encodedKey()
+            return unsafe PyObject_GetItem(container, key.pointer)
         }
 
         borrowing func set<T: Encodable & ~Copyable>(_ value: borrowing T) throws {
@@ -55,7 +65,9 @@ extension Object {
         }
 
         borrowing func set(_ value: borrowing Object) throws {
-            let key = try checkedKey()
+            _ = try Interpreter.Storage.requireCurrent()
+            let key = try encodedKey()
+
             try Object.check(
                 unsafe PyObject_SetItem(container, key.pointer, value.pointer),
                 "Unable to set a Python variable.",
@@ -63,16 +75,16 @@ extension Object {
         }
 
         borrowing func remove() throws {
-            let key = try checkedKey()
+            _ = try Interpreter.Storage.requireCurrent()
+            let key = try encodedKey()
             guard unsafe PyObject_DelItem(container, key.pointer) == 0 else {
                 throw missing()
             }
         }
 
         @_lifetime(borrow self)
-        private borrowing func checkedKey() throws -> Object {
-            _ = try Interpreter.Storage.requireCurrent()
-            return switch key {
+        private borrowing func encodedKey() throws -> Object {
+            switch key {
             case let .name(value), let .string(value):
                 try Object(encoding: value, in: self)
             case let .index(value):

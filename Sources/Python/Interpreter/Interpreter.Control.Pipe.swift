@@ -6,8 +6,8 @@ internal import libcpython
 import Synchronization
 internal import SystemPackage
 
-extension Session.Control {
-    /// Wakes the Python event loop. A Swift export can also send a pending-work byte.
+extension Interpreter.Control {
+    // A byte signals pending work. Closing the writer signals completion to the event loop.
     final class Pipe: Sendable {
         private struct Descriptors {
             var reader: Int32?
@@ -47,12 +47,15 @@ extension Session.Control {
                     throw Errno.badFileDescriptor
                 }
 
-                let descriptor = FileDescriptor(rawValue: writer)
-                var byte: UInt8 = 1
-                try withUnsafeBytes(of: &byte) { buffer in
-                    guard unsafe try descriptor.write(buffer) == 1 else {
-                        throw Errno.ioError
-                    }
+                try Self.writeNotification(to: FileDescriptor(rawValue: writer))
+            }
+        }
+
+        private static func writeNotification(to descriptor: FileDescriptor) throws {
+            var byte: UInt8 = 1
+            try withUnsafeBytes(of: &byte) { buffer in
+                guard unsafe try descriptor.write(buffer) == 1 else {
+                    throw Errno.ioError
                 }
             }
         }

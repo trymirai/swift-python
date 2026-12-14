@@ -2,8 +2,6 @@
 //  Created by Anton Spivak
 //
 
-internal import libcpython
-
 // MARK: - Value
 
 /// Copied Python scalars and containers that can outlive the interpreter.
@@ -14,6 +12,7 @@ public enum Value: Sendable {
     case float(Double)
     case string(String)
     case bytes([UInt8])
+
     case list([Value])
     case dictionary([String: Value])
 }
@@ -48,6 +47,6 @@ extension Value: Encodable {
 extension Value: Decodable {
     public init(from decoder: borrowing Decoder) throws {
         let object = try decoder.object()
-        self = try object.value(depth: decoder.depth)
+        self = try object.value()
     }
 }

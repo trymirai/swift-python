@@ -15,29 +15,29 @@ public extension Runtime.Paths {
             self.directory = directory.lexicallyNormalized()
         }
 
-        public var manifestFile: FilePath {
-            directory.appending("environment.json")
-        }
-
-        /// The staging path for writers holding the environment lock.
-        public var stagedManifestFile: FilePath {
-            directory.appending(".environment.json.tmp")
-        }
-
-        /// A writer-specific staging path for shared preparations.
-        public func stagedManifestFile(identifier: String) -> FilePath {
-            directory.appending(".environment-" + identifier + ".json.tmp")
-        }
-
         public var lockFile: FilePath {
             directory.appending("environment.lock")
         }
 
-        public var temporaryPackagesDirectory: FilePath {
+        public var manifestFile: FilePath {
+            directory.appending("environment.json")
+        }
+
+        // A session holds an exclusive lease and can reuse one staging path.
+        var stagedManifestFile: FilePath {
+            directory.appending(".environment.json.tmp")
+        }
+
+        // Shared preparations can run in separate processes at the same time.
+        func stagedManifestFile(identifier: String) -> FilePath {
+            directory.appending(".environment-" + identifier + ".json.tmp")
+        }
+
+        var temporaryPackagesDirectory: FilePath {
             directory.appending(Runtime.Paths.sitePackagesName)
         }
 
-        public func packagesDirectory(for slot: Slot) -> FilePath {
+        package func packagesDirectory(for slot: Slot) -> FilePath {
             directory.appending(Runtime.Paths.sitePackagesName + "-" + slot.rawValue)
         }
     }
@@ -45,8 +45,8 @@ public extension Runtime.Paths {
 
 // MARK: - Runtime.Paths.Environment.Slot
 
-public extension Runtime.Paths.Environment {
-    /// Alternating package directories for a persistent session environment.
+package extension Runtime.Paths.Environment {
+    // Stage into the inactive directory before the manifest selects it.
     enum Slot: String, CaseIterable, Sendable {
         case a
         case b

@@ -35,9 +35,10 @@ public extension Runtime {
         )
     }
 
-    /// Prepares a project's pure-Python dependencies as an embeddable site-packages ZIP.
+    /// Prepares a project's dependencies as an embeddable site-packages ZIP.
     /// Pass `module` to include the flat-layout project package. For cross-platform bundles,
     /// supply the destination's PEP 508 platform markers in `targetEnvironment`.
+    /// If these differ from the host, the resolver selects portable wheels only.
     func bundle(
         project directory: String,
         module: String? = nil,
@@ -46,14 +47,15 @@ public extension Runtime {
     ) async throws {
         let project = try Path(directory)
         let destination = try Path(output)
-        try await withPackageService { service, configuration, execution in
+
+        try await withPackageService { service, configuration, interruption in
             try await service.bundle(
                 project: project,
                 module: module,
                 output: destination,
                 targetEnvironment: targetEnvironment,
                 configuration: configuration,
-                execution: execution,
+                interruption: interruption,
             )
         }
     }
@@ -73,12 +75,12 @@ public extension Runtime {
         _ operation: (
             Environment.Service,
             Environment.Configuration,
-            Session.Control,
+            Interruption,
         ) async throws -> Result,
     ) async throws -> Result {
-        try await Environment.withPackageOperation { execution in
+        try await Interruption().run { interruption in
             let (service, configuration) = try await packaging.open()
-            return try await operation(service, configuration, execution)
+            return try await operation(service, configuration, interruption)
         }
     }
 }

@@ -30,26 +30,17 @@ struct PythonPropertyMacro: PeerMacro {
         attribute: AttributeSyntax,
     ) throws -> [DeclSyntax] {
         let type = try property.importedTypeSource()
-        switch attribute.argument(named: "isReadOnly") {
-        case "true":
+        guard try property.readOnlySource(for: attribute) == "false" else {
             return []
-        case "false", nil:
-            break
-        default:
-            throw MacroExpansionErrorMessage(
-                "Use a boolean literal for an imported property's isReadOnly.",
-            )
         }
 
         let name = property.pythonNameSource
-        let setterBody = property.variable.modifiers.declaresStaticMember
-            ? "try Self._pSetClassProperty(newValue, forKey: \(name))"
-            : "try self { try $0.set(newValue, forAttribute: \(name)) }"
-        return writeMethods(
-            for: property,
-            type: type,
-            setterBody: setterBody,
-        )
+        let setterBody = if property.isStatic {
+            "try Self._pSetClassProperty(newValue, forKey: \(name))"
+        } else {
+            "try self._pSetInstanceProperty(newValue, forKey: \(name))"
+        }
+        return writeMethods(for: property, type: type, setterBody: setterBody)
     }
 
     private static func projectedPeers(
@@ -57,58 +48,20 @@ struct PythonPropertyMacro: PeerMacro {
         attribute: AttributeSyntax,
         in context: some MacroExpansionContext,
     ) throws -> [DeclSyntax] {
+        let setter = try property.projectedSetter(for: attribute)
         let name = property.pythonNameSource
         let documentation = attribute.documentationSource
-
-        let setter = try projectedSetter(
-            for: property,
-            isReadOnly: attribute.argument(named: "isReadOnly") == "true",
-        )
-
         let annotation = property.projectedAnnotationSource
+        let readOnly = try property.readOnlySource(for: attribute)
+
         let definition = """
         collector.addProperty(
             \(property.owner.name).self, name: \(name), documentation: \(documentation),
-            annotation: \(annotation),
+            annotation: \(annotation), isReadOnly: \(readOnly),
             getter: { instance, _, encoder in try encoder.encode(instance.\(property.swiftSpelling)) },
-            setter: \(setter))
+            setter: \(setter ?? "nil"))
         """
-        let registration = ExportRegistration(
-            name: property.name,
-            definition: definition,
-            in: context,
-        )
-        return [registration.declaration]
-    }
-
-    private static func projectedSetter(
-        for property: PropertyDeclaration,
-        isReadOnly: Bool,
-    ) throws -> String {
-        guard case let .accessors(accessors) = property.binding.accessorBlock?.accessors else {
-            return "nil"
-        }
-
-        if accessors.contains(where: { $0.effectSpecifiers?.asyncSpecifier != nil }) {
-            throw MacroExpansionErrorMessage("Python properties must have synchronous accessors.")
-        }
-
-        let hasPrivateSetter = property.variable.modifiers.contains {
-            $0.detail?.detail.text == "set"
-                && ["private", "fileprivate"].contains($0.name.text)
-        }
-        let hasWriteAccessor = accessors.contains {
-            ["set", "willSet", "didSet", "_modify"].contains($0.accessorSpecifier.text)
-        }
-
-        guard
-            property.variable.bindingSpecifier.text != "let",
-            !isReadOnly, !hasPrivateSetter, hasWriteAccessor
-        else {
-            return "nil"
-        }
-
-        return "{ instance, decoder, _ in instance.\(property.swiftSpelling) = try decoder.decode() }"
+        return [registration(for: property, definition: definition, in: context)]
     }
 
     private static func storedPeers(
@@ -121,29 +74,33 @@ struct PythonPropertyMacro: PeerMacro {
         }
 
         let (type, field) = try property.storageSource()
-        let writeMethods = writeMethods(
+        let writers = writeMethods(
             for: property,
             type: type,
             setterBody: "try self._pSetProperty(newValue, for: \(field))",
         )
-        if property.access == "private" || property.access == "fileprivate" {
-            return writeMethods
+
+        if property.isPrivate {
+            return writers
         }
 
         let name = property.pythonNameSource
         let documentation = attribute.documentationSource
-        let readOnly = attribute.argument(named: "isReadOnly") ?? "false"
+        let readOnly = try property.readOnlySource(for: attribute)
 
         let definition = """
         collector.addStoredProperty(\(property.owner.name).self, name: \(name), property: \(field),
             documentation: \(documentation), annotation: .init((\(type)).self), isReadOnly: \(readOnly))
         """
-        let registration = ExportRegistration(
-            name: property.name,
-            definition: definition,
-            in: context,
-        )
-        return writeMethods + [registration.declaration]
+        return writers + [registration(for: property, definition: definition, in: context)]
+    }
+
+    private static func registration(
+        for property: PropertyDeclaration,
+        definition: String,
+        in context: some MacroExpansionContext,
+    ) -> DeclSyntax {
+        ExportRegistration(name: property.name, definition: definition, in: context).declaration
     }
 
     private static func writeMethods(
@@ -152,8 +109,7 @@ struct PythonPropertyMacro: PeerMacro {
         setterBody: String,
     ) -> [DeclSyntax] {
         let accessPrefix = property.access.map { $0 + " " } ?? ""
-        let prefix = accessPrefix +
-            (property.variable.modifiers.declaresStaticMember ? "static " : "")
+        let prefix = accessPrefix + (property.isStatic ? "static " : "")
         let setterName = property.swiftSetterName
 
         let setter = DeclSyntax(stringLiteral: """
@@ -174,6 +130,94 @@ struct PythonPropertyMacro: PeerMacro {
     }
 }
 
+private extension PropertyDeclaration {
+    var isStatic: Bool {
+        variable.modifiers.declaresStaticMember
+    }
+
+    var isPrivate: Bool {
+        access == "private" || access == "fileprivate"
+    }
+
+    private var hasPrivateSetter: Bool {
+        variable.modifiers.contains { modifier in
+            modifier.detail?.detail.text == "set"
+                && ["private", "fileprivate"].contains(modifier.name.text)
+        }
+    }
+
+    // Exports can evaluate an expression at runtime. Imports need a literal to
+    // decide whether the macro emits a writer.
+    func readOnlySource(for attribute: AttributeSyntax) throws -> String {
+        if let legacy = attribute.argument(named: "isReadOnly") {
+            if owner.isImportedClass, legacy != "true", legacy != "false" {
+                throw MacroExpansionErrorMessage(
+                    "Use a boolean literal for an imported property's isReadOnly.",
+                )
+            }
+            return legacy
+        }
+
+        switch attribute.argument(named: "access") {
+        case nil, ".inferred":
+            return owner.isImportedClass ? "true" : "false"
+        case ".readOnly":
+            return "true"
+        case ".readWrite":
+            return "false"
+        default:
+            throw MacroExpansionErrorMessage(
+                "Use .inferred, .readOnly, or .readWrite for property access.",
+            )
+        }
+    }
+
+    func getterBody() throws -> String {
+        guard owner.isImportedClass else {
+            let field = try storageSource().field
+            return "try self._pGetProperty(\(field))"
+        }
+
+        _ = try importedTypeSource()
+        let name = pythonNameSource
+        if isStatic {
+            return "try Self._pGetClassProperty(\(name))"
+        }
+        return "try self { try $0.value(forAttribute: \(name)).decode() }"
+    }
+
+    func projectedSetter(for attribute: AttributeSyntax) throws -> String? {
+        guard try canProjectSetter() else {
+            if attribute.argument(named: "access") == ".readWrite" {
+                throw MacroExpansionErrorMessage(
+                    "A read-write export requires a visible Swift setter.",
+                )
+            }
+            return nil
+        }
+
+        return "{ instance, decoder, _ in instance.\(swiftSpelling) = try decoder.decode() }"
+    }
+
+    private func canProjectSetter() throws -> Bool {
+        guard case let .accessors(accessors) = binding.accessorBlock?.accessors else {
+            return false
+        }
+
+        if accessors.contains(where: { $0.effectSpecifiers?.asyncSpecifier != nil }) {
+            throw MacroExpansionErrorMessage("Python properties must have synchronous accessors.")
+        }
+
+        guard variable.bindingSpecifier.text != "let", !hasPrivateSetter else {
+            return false
+        }
+
+        return accessors.contains {
+            ["set", "willSet", "didSet", "_modify"].contains($0.accessorSpecifier.text)
+        }
+    }
+}
+
 // MARK: - PythonPropertyGetterMacro
 
 struct PythonPropertyGetterMacro: AccessorMacro {
@@ -184,18 +228,7 @@ struct PythonPropertyGetterMacro: AccessorMacro {
     ) throws -> [AccessorDeclSyntax] {
         let property = try PropertyDeclaration(declaration, in: context)
 
-        let body: String
-        if property.owner.isImportedClass {
-            _ = try property.importedTypeSource()
-            let name = property.pythonNameSource
-            body = property.variable.modifiers.declaresStaticMember
-                ? "try Self._pGetClassProperty(\(name))"
-                : "try self { try $0.value(forAttribute: \(name)).decode() }"
-        } else {
-            let field = try property.storageSource().field
-            body = "try self._pGetProperty(\(field))"
-        }
-
+        let body = try property.getterBody()
         return [AccessorDeclSyntax(stringLiteral: """
         get throws {
             \(body)

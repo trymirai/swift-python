@@ -58,7 +58,9 @@ final class ImportedCall<Result: Sendable>: Sendable {
         )
     }
 
-    func value(during callback: Session.Control.ExportCall) async throws -> Result {
+    // MARK: Calls from an export or a session
+
+    func value(during callback: Interpreter.Control.ExportCall) async throws -> Result {
         await withTaskCancellationHandler(
             operation: {
                 await withCheckedContinuation { continuation in
@@ -76,7 +78,7 @@ final class ImportedCall<Result: Sendable>: Sendable {
     func value(
         in session: Session?,
         from parent: Context? = nil,
-        scope: (any Sendable)? = nil,
+        scope: any Sendable? = nil,
     ) async throws -> Result {
         try Task.checkCancellation()
         guard let session else {
@@ -105,13 +107,13 @@ final class ImportedCall<Result: Sendable>: Sendable {
             streamsOutput: execution.hasOutputHandler,
             in: attachment,
         )
+
         let run = try module(methodNamed: "run_imported")
         let awaitResult = try Object(encoding: awaitsResult, in: attachment)
 
         do {
             _ = unsafe try run.callInterruptibly(
                 [request.pointer, control.pointer, awaitResult.pointer],
-                using: execution,
             )
         } catch {
             // The driver can exit before Python sends the terminal callback.
@@ -130,7 +132,9 @@ final class ImportedCall<Result: Sendable>: Sendable {
         return true
     }
 
-    private func submit(_ continuation: Continuation, to callback: Session.Control.ExportCall) {
+    // MARK: Completion and cancellation
+
+    private func submit(_ continuation: Continuation, to callback: Interpreter.Control.ExportCall) {
         guard state.withLock({ $0.install(continuation) }) else {
             continuation.resume()
             return
@@ -246,13 +250,7 @@ extension ImportedCall: ImportedCallRequest {
             let pending = state.withLock { $0.isPending }
             return try Object(encoding: pending, in: attachment)
         case "call":
-            do {
-                return try invoke(in: attachment)
-            } catch {
-                // Re-raising a Swift error in Python can only reconstruct built-in exceptions.
-                finish(.failure(error))
-                throw error
-            }
+            return try invoke(in: attachment)
         case "return":
             finish(Swift::Result { try decode(request.tupleItem(at: 1)) })
         case "raise":
@@ -268,6 +266,17 @@ extension ImportedCall: ImportedCallRequest {
 
     @_lifetime(borrow attachment)
     private func invoke(in attachment: borrowing PThread.Attachment) throws -> Object {
+        do {
+            return try callReceiver(in: attachment)
+        } catch {
+            // Re-raising a Swift error in Python can only reconstruct built-in exceptions.
+            finish(.failure(error))
+            throw error
+        }
+    }
+
+    @_lifetime(borrow attachment)
+    private func callReceiver(in attachment: borrowing PThread.Attachment) throws -> Object {
         guard state.withLock({ $0.isPending }) else {
             throw CancellationError()
         }
@@ -278,8 +287,8 @@ extension ImportedCall: ImportedCallRequest {
         } else {
             consume object
         }
-        let value = try function(arguments: arguments, keywords: keywords)
 
+        let value = try function(arguments: arguments, keywords: keywords)
         return unsafe _overrideLifetime(consume value, borrowing: attachment)
     }
 
@@ -292,7 +301,7 @@ extension ImportedCall: ImportedCallRequest {
 }
 
 public extension Reference {
-    /// Compiler support for an asynchronous imported instance method.
+    // An active export must reuse its Python loop. Enqueuing on its session would deadlock.
     @_documentation(visibility: internal)
     func _pAwaitMethod<Result: Sendable>(
         _ name: String,
@@ -307,6 +316,7 @@ public extension Reference {
             keywords: keywords,
             decode: decode,
         )
+
         if let callback = try CurrentContext.activeExport() {
             return try await call.value(during: callback)
         }
@@ -318,7 +328,6 @@ public extension Reference {
 }
 
 public extension _PImported {
-    /// Compiler support for an asynchronous imported class method.
     @_documentation(visibility: internal)
     static func _pAwaitMethod<Result: Sendable>(
         _ name: String,
@@ -326,7 +335,7 @@ public extension _PImported {
         keywords: [(String, any Encodable & Sendable)],
         in session: Session? = nil,
         from parent: Context? = nil,
-        scope: (any Sendable)? = nil,
+        scope: any Sendable? = nil,
         decode: @escaping @Sendable (borrowing Object) throws -> Result,
     ) async throws -> Result {
         let call = ImportedCall(

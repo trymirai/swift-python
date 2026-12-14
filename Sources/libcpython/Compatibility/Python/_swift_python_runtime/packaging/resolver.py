@@ -14,7 +14,7 @@ from packaging.version import Version
 from resolvelib import AbstractProvider, BaseReporter, ResolutionImpossible, Resolver
 
 from .candidate import Candidate, Distribution, Wheel
-from .configuration import ABI, Configuration, supports_python
+from .configuration import ABI, MARKER_ENVIRONMENT, Configuration, supports_python
 from .paths import walk_files
 from .requirements import parse_requirements
 from .wheels import WheelCache
@@ -39,6 +39,7 @@ def prepare(request: dict, configuration: Configuration) -> dict:
         *local_roots,
         *parse_requirements(list(configuration.base), configuration.markers),
     ]
+
     base = {name: package for name, package in configuration.base.items() if name not in overrides}
     installed = request["installed"]
     provider = Provider(replace(configuration, base=base), installed, request["update"], pinned)
@@ -155,12 +156,10 @@ class Provider(AbstractProvider):
         return _dependencies_for_extras(values, candidate.extras, self.configuration.markers)
 
     def _index_files(self, name: str) -> list[dict]:
-        cached = self._index_cache.get(name)
-        if cached is not None:
-            return cached
-
-        files = self._fetch_index_files(name)
-        self._index_cache[name] = files
+        files = self._index_cache.get(name)
+        if files is None:
+            files = self._fetch_index_files(name)
+            self._index_cache[name] = files
         return files
 
     def _fetch_index_files(self, name: str) -> list[dict]:
@@ -190,11 +189,12 @@ class Provider(AbstractProvider):
         return data["files"]
 
     def _index_wheels(self, name: str, requirements: list[Requirement]) -> Iterator[Wheel]:
+        portable = self.configuration.markers != MARKER_ENVIRONMENT
         for file in self._index_files(name):
             filename = file["filename"]
 
             try:
-                version = Wheel.version_for(name, filename)
+                version, rank = Wheel.parse_filename(name, filename, portable=portable)
             except ValueError:
                 continue
 
@@ -206,7 +206,7 @@ class Provider(AbstractProvider):
 
             digest = file.get("hashes", {}).get("sha256", "")
             url = urllib.parse.urljoin(self.configuration.index + name + "/", file["url"])
-            yield Wheel(name, version, filename, url, digest)
+            yield Wheel(name, version, filename, url, digest, rank)
 
     def _candidates(
         self,
@@ -225,9 +225,10 @@ class Provider(AbstractProvider):
             if name in self.pinned:
                 return
 
+        # For the same version prefer the earliest matching tag in sys_tags().
         wheels = sorted(
             self._index_wheels(name, requirements),
-            key=lambda wheel: (wheel.version, wheel.filename),
+            key=lambda wheel: (wheel.version, -wheel.tag_rank, wheel.filename),
             reverse=True,
         )
         yield from (Candidate(wheel, extras) for wheel in wheels)

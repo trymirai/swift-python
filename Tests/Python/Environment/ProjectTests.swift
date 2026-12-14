@@ -10,28 +10,14 @@ import Testing
 @Test
 func projectStartupSelectsOnlyProjectModules() async throws {
     try await withTemporaryDirectory { root in
-        let project = root.appending("project")
-        let files = FileSystem.shared
-        try await files.createDirectory(
-            at: project.appending("_without_initializer"),
-            withIntermediateDirectories: true,
-        )
-        try await "pass".write(toFileAt: project.appending("a.py"))
-        let outside = root.appending("outside.py")
-        try await "raise AssertionError('loaded outside the project')".write(toFileAt: outside)
-
+        let project = try await writeProjectWithoutStartupPackage(in: root)
         let runtime = try await Python::Runtime(cacheDirectory: root.appending("cache").string)
 
-        func withStartup(
-            _ module: String?,
-            importPaths: [String],
-            _ test: (Python::Session) async throws -> Void,
-        ) async throws {
-            let session = try await runtime.session(
+        func makeSession(_ module: String?, importPaths: [String]) async throws -> Python::Session {
+            try await runtime.session(
                 .project(directory: project.string, module: module),
                 importPaths: importPaths,
             )
-            try await withSession(session, test)
         }
 
         func expectStartupError(
@@ -39,12 +25,13 @@ func projectStartupSelectsOnlyProjectModules() async throws {
             importPaths: [String] = [],
             containing diagnostic: String,
         ) async throws {
-            try await withStartup(module, importPaths: importPaths) { session in
-                let error = try await #require(throws: Python::Failure.self) {
-                    try await session.initialize()
-                }
-                #expect(error.traceback?.contains(diagnostic) == true)
+            let session = try await makeSession(module, importPaths: importPaths)
+            defer { await session.close() }
+
+            let error = try await #require(throws: Python::Failure.self) {
+                try await session.initialize()
             }
+            #expect(error.traceback?.contains(diagnostic) == true)
         }
 
         try await expectStartupError(
@@ -61,10 +48,9 @@ func projectStartupSelectsOnlyProjectModules() async throws {
             ("reporting", "reporting"),
         ]
         for (module, name) in selections {
-            try await withStartup(module, importPaths: [sources.string]) { session in
-                let loaded = try await session.get("__name__", as: String.self)
-                #expect(loaded == name)
-            }
+            let session = try await makeSession(module, importPaths: [sources.string])
+            defer { await session.close() }
+            #expect(try await session.get("__name__", as: String.self) == name)
         }
 
         for module in ["missing", "alpha.missing", "outside", "sys"] {
@@ -77,6 +63,20 @@ func projectStartupSelectsOnlyProjectModules() async throws {
     }
 }
 
+private func writeProjectWithoutStartupPackage(in root: FilePath) async throws -> FilePath {
+    let project = root.appending("project")
+    let files = FileSystem.shared
+    try await files.createDirectory(
+        at: project.appending("_without_initializer"),
+        withIntermediateDirectories: true,
+    )
+    try await "pass".write(toFileAt: project.appending("a.py"))
+
+    let outside = root.appending("outside.py")
+    try await "raise AssertionError('loaded outside the project')".write(toFileAt: outside)
+    return project
+}
+
 private func writeStartupCandidates(in project: FilePath) async throws -> FilePath {
     let files = FileSystem.shared
     for name in ["zeta", "0-invalid", "alpha"] {
@@ -85,6 +85,7 @@ private func writeStartupCandidates(in project: FilePath) async throws -> FilePa
         try await "pass".write(toFileAt: package.appending("__init__.py"))
     }
     try await "pass".write(toFileAt: project.appending("zeta/entry.py"))
+
     let sources = project.appending("src")
     try await files.createDirectory(at: sources, withIntermediateDirectories: false)
     try await "pass".write(toFileAt: sources.appending("reporting.py"))
@@ -220,33 +221,14 @@ func environmentClaimsItsSlotsBeforeReapingStaging() async throws {
 func packageChangesRequireResetAndPublishOneSlot() async throws {
     try await ProjectFixture.withFixture { fixture in
         try await fixture.withProject { session in
-            let root = fixture.environmentRoot
-            let cache = try await fixture.runtime.paths
-            let alternateSlot = root.appending("site-packages-b")
-            let files = FileSystem.shared
+            try await checkChangesBeforeReset(in: session, fixture: fixture)
+
             let packages = session.packages
-
-            let installed = try await packages.installed()
-            let unpacked = try await ProjectFixture.unpackedWheels(in: cache)
-            #expect(installed == ["sampledep": "1.0", "sampleleaf": "1.0", "sharedbase": "1.0"])
-            #expect(try await session.evaluate("counter = 41; answer()").output.stdout == "42\n")
-            let previous = try await fixture.readManifest()
-
-            #expect(try await packages.install(requirements: ["sampleextra"]) == .requiresReset)
-            try await fixture.addDependencyUpdate()
-            #expect(try await packages.update() == .requiresReset)
-
-            #expect(try await ProjectFixture.unpackedWheels(in: cache) == unpacked)
-            #expect(try await packages.installed() == installed)
-            #expect(try await fixture.readManifest() == previous)
-            #expect(try await files.info(forFileAt: alternateSlot) == nil)
-            #expect(try await session.evaluate("answer()").output.stdout == "42\n")
-
             try await session.reset()
             #expect(try await packages.update() == .applied)
             #expect(try await packages.install(requirements: ["sampleextra"]) == .applied)
             #expect(try await packages.installed()["sampledep"] == "2.0")
-            #expect(try await session.evaluate("answer()").output.stdout == "42\n")
+            try await expectStdout("42\n", from: "answer()", in: session)
             #expect(try await packages.uninstall(["sampleextra"]) == .requiresReset)
 
             await #expect(throws: Python::Failure.self) {
@@ -257,10 +239,35 @@ func packageChangesRequireResetAndPublishOneSlot() async throws {
             #expect(try await packages.uninstall(["sampleextra"]) == .applied)
             #expect(try await packages.installed()["sampleextra"] == nil)
 
-            let entries = try await ProjectFixture.directoryNames(at: root)
+            let entries = try await ProjectFixture.directoryNames(at: fixture.environmentRoot)
             #expect(entries == ["environment.json", "environment.lock", "site-packages-b"])
         }
     }
+}
+
+private func checkChangesBeforeReset(
+    in session: Python::Session,
+    fixture: ProjectFixture,
+) async throws {
+    let root = fixture.environmentRoot
+    let cache = try await fixture.runtime.paths
+    let packages = session.packages
+
+    let installed = try await packages.installed()
+    let unpacked = try await ProjectFixture.unpackedWheels(in: cache)
+    #expect(installed == ["sampledep": "1.0", "sampleleaf": "1.0", "sharedbase": "1.0"])
+    try await expectStdout("42\n", from: "counter = 41; answer()", in: session)
+    let previous = try await fixture.readManifest()
+
+    #expect(try await packages.install(requirements: ["sampleextra"]) == .requiresReset)
+    try await fixture.addDependencyUpdate()
+    #expect(try await packages.update() == .requiresReset)
+
+    #expect(try await ProjectFixture.unpackedWheels(in: cache) == unpacked)
+    #expect(try await packages.installed() == installed)
+    #expect(try await fixture.readManifest() == previous)
+    try await expectFileType(nil, at: root.appending("site-packages-b"))
+    try await expectStdout("42\n", from: "answer()", in: session)
 }
 
 @Test
@@ -281,8 +288,8 @@ func failedPackagePublicationKeepsThePreviousSlot() async throws {
 
             #expect(try await session.packages.installed() == installed)
             #expect(try await fixture.readManifest() == previous)
-            #expect(try await files.info(forFileAt: root.appending("site-packages-b")) == nil)
-            #expect(try await session.evaluate("answer()").output.stdout == "41\n")
+            try await expectFileType(nil, at: root.appending("site-packages-b"))
+            try await expectStdout("41\n", from: "answer()", in: session)
         }
     }
 }
@@ -298,10 +305,7 @@ func savedProjectEnvironmentReopensOffline() async throws {
             #expect(try await session.packages.install(requirements: ["sampleextra"]) == .applied)
         }
 
-        try await fixture.write(
-            "# Project requirements\nsampledep>=1\n",
-            to: "project/requirements.txt",
-        )
+        try await fixture.writeRequirements("# Project requirements\nsampledep>=1\n")
         try await fixture.write(
             """
             [project]
@@ -317,16 +321,18 @@ func savedProjectEnvironmentReopensOffline() async throws {
         try await Python::Runtime.clearPackageCache(at: cache.string)
         let remainingWheels = try await ProjectFixture.directoryNames(at: cache.appending("wheels"))
         #expect(remainingWheels == ["keep.txt"])
-        #expect(try await FileSystem.shared.info(forFileAt: cache.appending("installed")) == nil)
+        try await expectFileType(nil, at: cache.appending("installed"))
         try await fixture.takeIndexOffline()
 
         try await fixture.withProject { session in
             let change = try await session.packages.resolve()
             #expect(change == .applied)
-            let answer = try await session.evaluate("answer()")
-            #expect(answer.output.stdout == "42\n")
-            let extra = try await session.evaluate("import sampleextra; print(sampleextra.VALUE)")
-            #expect(extra.output.stdout == "9\n")
+            try await expectStdout("42\n", from: "answer()", in: session)
+            try await expectStdout(
+                "9\n",
+                from: "import sampleextra; print(sampleextra.VALUE)",
+                in: session,
+            )
         }
     }
 }
@@ -396,7 +402,6 @@ func invalidSavedManifestKeepsCurrentSlot() async throws {
     try await ProjectFixture.withFixture { fixture in
         try await fixture.withProject { _ in }
 
-        let files = FileSystem.shared
         let root = fixture.environmentRoot
         let manifest = fixture.manifest
         let contents = try await fixture.readManifest()
@@ -410,9 +415,8 @@ func invalidSavedManifestKeepsCurrentSlot() async throws {
             await #expect(throws: Python::Failure.self) {
                 try await fixture.withProject { _ in }
             }
-            let packages = try await files.info(forFileAt: root.appending("site-packages-a"))
-            #expect(packages?.type == .directory)
-            #expect(try await files.info(forFileAt: manifest)?.type == .regular)
+            try await expectFileType(.directory, at: root.appending("site-packages-a"))
+            try await expectFileType(.regular, at: manifest)
         }
 
         try await contents.write(toFileAt: manifest, options: replace)
@@ -477,10 +481,11 @@ func projectDiscoversPreparedPackages() async throws {
             try await withSession(session) { session in
                 let installed = try await session.packages.installed()
                 #expect(installed["sharedbase"] == version)
-                let output = try await session.evaluate(
-                    "import sharedbase; print(sharedbase.VALUE)",
+                try await expectStdout(
+                    "\(value)\n",
+                    from: "import sharedbase; print(sharedbase.VALUE)",
+                    in: session,
                 )
-                #expect(output.output.stdout == "\(value)\n")
             }
         }
 
@@ -507,14 +512,8 @@ func conflictingRequirementsDoNotFallBackToRuntimePackages() async throws {
             version: "2.0",
             value: 27,
         )
-        try await fixture.write("sharedbase<2\n", to: "project/requirements.txt")
-        let error = try await #require(throws: Python::Failure.self) {
-            try await fixture.runtime.session(
-                fixture.projectStartup,
-                environmentDirectory: fixture.environment,
-                packages: [project],
-            )
-        }
+        try await fixture.writeRequirements("sharedbase<2\n")
+        let error = try await fixture.requireProjectConflict(with: project)
         #expect(error.message.contains("Package dependency conflict"))
         #expect(error.message.contains("sharedbase<2"))
         #expect(error.message.contains("sharedbase==2.0"))
@@ -546,14 +545,8 @@ func conversationInstallationOverridesAndRevealsTheProjectSource() async throws 
             #expect(retained == .applied)
         }
 
-        try await fixture.write("sharedbase<3\n", to: "project/requirements.txt")
-        let conflict = try await #require(throws: Python::Failure.self) {
-            try await fixture.runtime.session(
-                fixture.projectStartup,
-                environmentDirectory: fixture.environment,
-                packages: [project],
-            )
-        }
+        try await fixture.writeRequirements("sharedbase<3\n")
+        let conflict = try await fixture.requireProjectConflict(with: project)
         #expect(conflict.message.contains("sharedbase<3"))
         #expect(conflict.message.contains("sharedbase==3.0"))
 
@@ -574,6 +567,21 @@ func conversationInstallationOverridesAndRevealsTheProjectSource() async throws 
             #expect(try await session.packages.installed() == ["sharedbase": "2.0"])
             let fallback = try await session.evaluate("import sharedbase; print(sharedbase.VALUE)")
             #expect(fallback.output.stdout == "27\n")
+        }
+    }
+}
+
+private extension ProjectFixture {
+    func requireProjectConflict(
+        with package: Python::Runtime.PackageSource,
+        sourceLocation: SourceLocation = #_sourceLocation,
+    ) async throws -> Python::Failure {
+        try await #require(throws: Python::Failure.self, sourceLocation: sourceLocation) {
+            try await runtime.session(
+                projectStartup,
+                environmentDirectory: environment,
+                packages: [package],
+            )
         }
     }
 }
@@ -601,7 +609,6 @@ func projectBundleLoadsFromEmbeddedBytesAndDisk(asynchronous: Bool) async throws
         let application = Python::Runtime.PackageSource.directory(
             fixture.root.appending("global").string,
         )
-        let delegate = FileAccessDelegate { $0.path.starts(with: resources) }
         let sources: [Python::Runtime.PackageSource] = [.embedded(bytes), .archive(archive.string)]
 
         for source in sources {
@@ -612,7 +619,6 @@ func projectBundleLoadsFromEmbeddedBytesAndDisk(asynchronous: Bool) async throws
             )
             let session = try await runtime.session(
                 .module(ProjectFixture.projectModule),
-                delegate: delegate,
             )
             try await withSession(session) { session in
                 try await session.set(resources.string, forKey: "resources_directory")
@@ -626,17 +632,34 @@ func projectBundleLoadsFromEmbeddedBytesAndDisk(asynchronous: Bool) async throws
 }
 
 @Test
+func wheelSelectionUsesInterpreterTagsAndDestinationMarkers() async throws {
+    try await ProjectFixture.withFixture { fixture in
+        try await fixture.addPlatformWheels()
+        try await fixture.writeRequirements("platformdep")
+
+        for portable in [false, true] {
+            try await fixture.withBundle(
+                named: portable ? "portable.zip" : "local.zip",
+                target: portable ? ["platform_machine": "other"] : [:],
+            ) { session in
+                _ = try await session.evaluate("from platformdep import VALUE")
+                let value: String = try await session.get("VALUE")
+                #expect(value == (portable ? "portable" : "native"))
+            }
+        }
+    }
+}
+
+@Test
 func offlineBundleUsesDestinationMarkersForRootsAndDependencies() async throws {
     try await ProjectFixture.withFixture { fixture in
         try await fixture.addConditionalDependency()
-        let requirements = FilePath(fixture.project).appending("requirements.txt")
-        try await "conditional; sys_platform == 'ios'".write(toFileAt: requirements)
+        try await fixture.writeRequirements("conditional; sys_platform == 'ios'")
 
         for (platform, system) in [("ios", "iOS"), ("linux", "Linux")] {
-            let archive = fixture.root.appending(platform + ".zip")
-            try await fixture.runtime.bundle(
-                project: fixture.project,
-                targetEnvironment: [
+            try await fixture.withBundle(
+                named: platform + ".zip",
+                target: [
                     "os_name": "posix",
                     "sys_platform": platform,
                     "platform_system": system,
@@ -644,10 +667,7 @@ func offlineBundleUsesDestinationMarkersForRootsAndDependencies() async throws {
                     "platform_release": "1",
                     "platform_version": "1",
                 ],
-                to: archive.string,
-            )
-            let session = try await fixture.runtime.session(packages: [.archive(archive.string)])
-            try await withSession(session) { session in
+            ) { session in
                 _ = try await session.evaluate("""
                 from importlib.util import find_spec
                 included = find_spec("conditional") is not None and find_spec("sampleleaf") is not None
@@ -655,6 +675,18 @@ func offlineBundleUsesDestinationMarkersForRootsAndDependencies() async throws {
                 #expect(try await session.get("included", as: Bool.self) == (platform == "ios"))
             }
         }
+    }
+}
+
+private extension ProjectFixture {
+    func withBundle(
+        named name: String,
+        target: [String: String],
+        _ test: (Python::Session) async throws -> Void,
+    ) async throws {
+        let archive = root.appending(name).string
+        try await runtime.bundle(project: project, targetEnvironment: target, to: archive)
+        try await withSession(runtime.session(packages: [.archive(archive)]), test)
     }
 }
 
@@ -684,14 +716,16 @@ private func checkBundledProject(in session: Python::Session) async throws {
     import inspect, pkgutil, tempfile
     from importlib.metadata import version, files as distribution_files, packages_distributions
     from importlib.resources import as_file, files
+    from pathlib import Path
 
     assert version("sampledep") == "2.0"
     assert "sampledep" in packages_distributions()
     assert any(str(path).endswith("__init__.py") for path in distribution_files("sampledep"))
-    from pathlib import Path
+
     assert Path(__file__).with_name("message.txt").read_text() == "embedded resource"
     assert "def answer" in inspect.getsource(answer)
     assert "helpers" in {name for _, name, _ in pkgutil.iter_modules(__path__)}
+
     tempfile.tempdir = resources_directory
     with as_file(files("\(ProjectFixture.projectModule)").joinpath("message.txt")) as resource:
         assert resource.read_text() == "embedded resource"

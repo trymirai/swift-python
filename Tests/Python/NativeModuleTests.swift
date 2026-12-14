@@ -2,7 +2,6 @@
 //  Created by Anton Spivak
 //
 
-import _NIOFileSystem
 import Python
 import Testing
 
@@ -18,6 +17,7 @@ func sqliteKeepsActualStateAfterErrors() async throws {
     connection.execute('CREATE TABLE values_ (value int)')
     values = []
     """)
+
     try await session.requireFailure(evaluating: """
     values.append(42)
     connection.execute('INSERT INTO values_ VALUES (42)')
@@ -26,6 +26,7 @@ func sqliteKeepsActualStateAfterErrors() async throws {
     cursor = connection.execute('SELECT value FROM values_')
     raise ValueError('state remains')
     """)
+
     let retained = try await session.evaluate("""
     assert values == [42]
     assert cursor.fetchone() == (42,)
@@ -58,10 +59,9 @@ func sqliteKeepsActualStateAfterErrors() async throws {
 func sqliteUsesOperatingSystemFileAccess() async throws {
     try await withTemporaryDirectory { root in
         let database = root.appending("native.sqlite")
-        let session = try await Python::Runtime().session(
-            delegate: FileAccessDelegate { _ in false },
-        )
+        let session = try await Python::Runtime().session()
         defer { await session.close() }
+
         try await session.set(database.string, forKey: "path")
 
         let result = try await session.evaluate("""
@@ -72,12 +72,24 @@ func sqliteUsesOperatingSystemFileAccess() async throws {
         connection.execute('INSERT INTO values_ VALUES (42)')
         connection.commit()
         connection.close()
+
         connection = sqlite3.connect(path)
         assert connection.execute('SELECT value FROM values_').fetchone() == (42,)
         connection.close()
         """)
         #expect(result.end == .finished)
-        #expect(try await FileSystem.shared.info(forFileAt: database)?.type == .regular)
+        try await expectFileType(.regular, at: database)
+
+        #if os(macOS) || os(Linux) || targetEnvironment(macCatalyst)
+        _ = try await session.evaluate("""
+        import subprocess
+
+        with open(path, "rb") as file:
+            contents = file.read()
+        assert contents.startswith(b"SQLite format 3")
+        assert subprocess.check_output(["/bin/cat", path]) == contents
+        """)
+        #endif
     }
 }
 
@@ -98,4 +110,33 @@ func opensslHashesKeepActualStateAfterErrors() async throws {
     assert value.hexdigest() == hashlib.sha256(b'firstsecond').hexdigest()
     """)
     #expect(result.end == .finished)
+}
+
+@Test(.timeLimit(.minutes(1)))
+func sessionSupportsPythonThreadsAndAsyncioExecutor() async throws {
+    let session = try await Python::Runtime().session()
+    defer { await session.close() }
+
+    _ = try await session.evaluate("""
+    import asyncio, threading
+
+    results = []
+
+    def record_daemon_flag():
+        results.append(threading.current_thread().daemon)
+
+    for daemon in (False, True):
+        worker = threading.Thread(target=record_daemon_flag, daemon=daemon)
+        worker.start()
+        worker.join()
+
+    assert results == [False, True]
+    assert await asyncio.to_thread(threading.get_ident) != threading.get_ident()
+    """)
+
+    try await session.reset()
+    _ = try await session.evaluate("""
+    import asyncio
+    assert await asyncio.to_thread(sum, [40, 2]) == 42
+    """)
 }

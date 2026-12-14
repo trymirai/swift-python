@@ -9,7 +9,6 @@ typedef struct {
     uintptr_t interpreter;
 
     void *context;
-
     SwiftFunctionCall call;
     SwiftFunctionDestroy destroy;
 } SwiftFunction;
@@ -40,7 +39,7 @@ call_function(PyObject *capsule, PyObject *arguments)
         return NULL;
     }
 
-    if (function->interpreter != CPython_InterpreterKey(NULL)) {
+    if (function->interpreter != CPython_InterpreterKey()) {
         PyErr_SetString(PyExc_RuntimeError, "A Swift callback belongs to another interpreter.");
         return NULL;
     }
@@ -64,10 +63,9 @@ new_function_capsule(void *context, SwiftFunctionCall call, SwiftFunctionDestroy
     }
 
     *function = (SwiftFunction){
-        .interpreter = CPython_InterpreterKey(NULL),
+        .interpreter = CPython_InterpreterKey(),
 
         .context = context,
-
         .call = call,
         .destroy = destroy,
     };

@@ -41,7 +41,7 @@ private class Counter {
     @PythonProperty
     var value: Int
 
-    @PythonProperty("readOnlyValue", isReadOnly: true)
+    @PythonProperty("readOnlyValue", access: .readOnly)
     var `default`: Int
 
     @PythonProperty
@@ -56,11 +56,13 @@ private class Counter {
     @PythonInit
     init(_ value: Int = 0, linkToSelf: Bool = false, in context: Python::Context) throws {
         CounterLifetime.instanceCount.withLock { $0 += 1 }
+
         try self.$value(value)
         try self.$default(7)
 
         if linkToSelf {
             try self.$next(self)
+
             // The construction scope keeps the self-linked wrapper alive during collection.
             _ = try context.import(module: "gc")(methodNamed: "collect")()
         }
@@ -111,10 +113,23 @@ private class Counter {
     }
 }
 
+// A legacy export can decide access at runtime even when Swift exposes a setter.
+private let prohibitsWrites = true
+
 extension Counter {
     @PythonFunction
     func extended(_ amount: Int) throws -> Int {
         try value + amount
+    }
+
+    @PythonProperty(isReadOnly: prohibitsWrites)
+    var protectedValue: Int {
+        get {
+            secret
+        }
+        set {
+            secret = newValue
+        }
     }
 
     @PythonProperty
@@ -183,15 +198,17 @@ func exportedClassHelpAndConstructorSignatures() async throws {
         assert parameters['value'].annotation == 'int'
         assert parameters['value'].default is not Parameter.empty
         assert signature(Counter).return_annotation is Signature.empty
+
         parameters = signature(Labeled).parameters
         assert list(parameters) == ['value', 'label']
         assert parameters['value'].default is Parameter.empty
         assert parameters['label'].default is not Parameter.empty
         assert getmro(Counter) == (Counter, object)
         assert getmro(Labeled) == (Labeled, Counter, object)
-        for cls in (ExistingCounter, ExistingInstance):
-            assert all(parameter.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)
-                       for parameter in signature(cls).parameters.values())
+
+        def check_returned_only(cls):
+            variadic = (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)
+            assert all(p.kind in variadic for p in signature(cls).parameters.values())
             try:
                 cls(1)
             except TypeError:
@@ -199,7 +216,7 @@ func exportedClassHelpAndConstructorSignatures() async throws {
             else:
                 raise AssertionError('A returned-only class accepted construction')
 
-        for cls in (Counter, Labeled, ExistingCounter, ExistingInstance):
+        def check_help(cls):
             assert cls.__new__.__module__ == cls.__module__
             assert cls.__new__.__qualname__ == f'{cls.__name__}.__new__'
             with redirect_stdout(StringIO()) as output:
@@ -208,6 +225,12 @@ func exportedClassHelpAndConstructorSignatures() async throws {
             assert '_swift_python_runtime' not in text
             assert '_SwiftObject' not in text
             assert 'NativeClasses' not in text and 'initialize(' not in text
+
+        for cls in (ExistingCounter, ExistingInstance):
+            check_returned_only(cls)
+
+        for cls in (Counter, Labeled, ExistingCounter, ExistingInstance):
+            check_help(cls)
         """,
         modules: [LabeledCounterModule.self],
     )
@@ -215,22 +238,22 @@ func exportedClassHelpAndConstructorSignatures() async throws {
 
 @Test
 func exportedClassInheritanceAndGarbageCollection() async throws {
-    let runtime = try await Python::Runtime()
-    // The base's module is pulled in by the exported Swift inheritance graph.
-    let session = try await runtime.session(modules: [LabeledCounterModule.self])
+    // Registering the subclass must also expose its base class in counter_base.
+    let session = try await Python::Runtime().session(modules: [LabeledCounterModule.self])
+    defer { await session.close() }
 
-    try await withSession(session) { session in
-        try await checkInheritedClass(in: session)
-        try await checkRejectedClassOperations(in: session)
-        try await checkClassLifetimes(in: session)
-    }
+    try await checkInheritedClass(in: session)
+    try await checkExportedAnnotations(in: session)
+    try await checkSelfLinkedCounter(in: session)
+    try await checkRejectedClassOperations(in: session)
+    try await checkClassLifetimes(in: session)
 }
 
 private func checkInheritedClass(in session: Python::Session) async throws {
     _ = try await session.evaluate("""
     from counter_base import Counter
     from counter_child import Labeled, echo, echoList, ExistingInstance
-    import inspect, weakref, gc, typing
+    import gc, weakref
 
     x = Labeled(40, label='x')
     assert isinstance(x, Counter)
@@ -241,13 +264,23 @@ private func checkInheritedClass(in session: Python::Session) async throws {
 
     assert x.myself() is x and echo(x) is x
     assert echoList([x, x]) == [x, x] and echoList([x])[0] is x
+
     x.doubled = 20
     assert x.doubled == 20
+    assert Counter.protectedValue.fset is None
+    assert x.protectedValue == 10
+
     x.value = 10
     x.__init__(999, label='changed')
     assert x.value == 10 and x.label == 'x'
     assert x.readOnlyValue == 7
     assert not hasattr(x, 'secret')
+    """)
+}
+
+private func checkExportedAnnotations(in session: Python::Session) async throws {
+    _ = try await session.evaluate("""
+    import inspect, typing
 
     assert list(inspect.signature(Counter.increment).parameters) == ['self', 'amount']
     assert inspect.signature(echo).return_annotation == 'counter_base.Counter'
@@ -256,7 +289,11 @@ private func checkInheritedClass(in session: Python::Session) async throws {
     assert typing.get_type_hints(Counter.recall)['return'] == Counter | None
     assert typing.get_type_hints(Counter.next.fget)['return'] == Counter | None
     assert Counter.next.__doc__.startswith('counter_base.Counter | None')
+    """)
+}
 
+private func checkSelfLinkedCounter(in session: Python::Session) async throws {
+    _ = try await session.evaluate("""
     linked = Counter(12, True)
     assert linked.value == 12 and linked.next is linked
     dead_linked = weakref.ref(linked)
@@ -270,7 +307,9 @@ private func checkRejectedClassOperations(in session: Python::Session) async thr
     _ = try await session.evaluate("""
     rejected = [
         (AttributeError, lambda: setattr(x, 'readOnlyValue', 8)),
+        (AttributeError, lambda: setattr(x, 'protectedValue', 22)),
         (AttributeError, lambda: setattr(x, 'other', 1)),
+
         (TypeError, lambda: setattr(Counter, 'extra', 1)),
         (TypeError, lambda: ExistingInstance()),
         (ValueError, lambda: Counter(-1, True)),
@@ -300,12 +339,14 @@ private func checkClassLifetimes(in session: Python::Session) async throws {
     _ = try await session.evaluate("""
     assert x.callback is None and x.invoke() == -1
     assert x.next is None and x.recall() is None
+
     x.next = x
     x.cache(x)
     x.callback = lambda captured=x: captured.value + 1
     assert x.next is x and x.recall() is x
     assert not hasattr(x, 'cached')
     assert x.invoke() == 11
+
     dead = weakref.ref(x)
     try:
         x.next = object()
@@ -314,6 +355,7 @@ private func checkClassLifetimes(in session: Python::Session) async throws {
     else:
         raise AssertionError("Expected a Counter")
     """)
+
     try await checkManagedPythonCounter(in: session)
     _ = try await session.evaluate("gc.collect(); assert dead() is None")
     #expect(CounterLifetime.instanceCount.withLock { $0 } == 0)
@@ -351,6 +393,7 @@ private func checkManagedSwiftCounter(in session: Python::Session) async throws 
         #expect(try counter.next === counter)
         return try Python::Managed(counter)
     }
+
     let value = try await managed { counter in
         #expect(try counter.next === counter)
         return try counter.increment(2)
@@ -369,6 +412,30 @@ func classIdentityAndSessionGenerations() async throws {
     }
 
     let peer = ExistingInstance()
+    try await checkWrapperLifetime(of: peer, in: session)
+    await #expect(throws: (any Swift::Error).self) { try await other.set(peer, forKey: "peer") }
+
+    let managed = try await session.enqueue { _ in try Python::Managed(peer) }
+    _ = try await session.evaluate("assert await peer.asynchronous() == 43", scope: 1)
+    _ = try await session.evaluate("assert await peer.asynchronous() == 42")
+
+    try await session.set(42, forKey: "value")
+    let value: Int = try await managed { peer in
+        await Task.yield()
+        #expect(peer.number == 42)
+        return try await session.get("value")
+    }
+    #expect(value == 42)
+
+    try await session.reset()
+    await #expect(throws: Python::Failure.self) { try await session.set(peer, forKey: "peer") }
+    await #expect(throws: Python::Failure.self) { try await managed { $0.number } }
+}
+
+private func checkWrapperLifetime(
+    of peer: ExistingInstance,
+    in session: Python::Session,
+) async throws {
     try await session.set(peer, forKey: "peer")
     let decoded = try await session.get("peer", as: ExistingInstance.self)
     #expect(decoded === peer)
@@ -382,22 +449,6 @@ func classIdentityAndSessionGenerations() async throws {
     // The Swift instance survives collection of the original Python wrapper.
     try await session.set(peer, forKey: "peer")
     _ = try await session.evaluate("assert peer.note is None and peer.number == 42")
-    await #expect(throws: (any Swift::Error).self) { try await other.set(peer, forKey: "peer") }
-
-    let managed = try await session.enqueue { _ in try Python::Managed(peer) }
-    _ = try await session.evaluate("assert await peer.asynchronous() == 43", scope: 1)
-    _ = try await session.evaluate("assert await peer.asynchronous() == 42")
-    try await session.set(42, forKey: "value")
-    let value: Int = try await managed { peer in
-        await Task.yield()
-        #expect(peer.number == 42)
-        return try await session.get("value")
-    }
-    #expect(value == 42)
-
-    try await session.reset()
-    await #expect(throws: Python::Failure.self) { try await session.set(peer, forKey: "peer") }
-    await #expect(throws: Python::Failure.self) { try await managed { $0.number } }
 }
 
 // MARK: - ReferenceModule
@@ -443,31 +494,17 @@ private final class ReferencePeer {
 
 @Test(.timeLimit(.minutes(3)))
 func failedEvaluationKeepsPythonAndSwiftObjects() async throws {
-    let python = try await Python::Runtime()
-    let session = try await python.session(modules: [ReferenceModule.self])
+    let session = try await Python::Runtime().session(modules: [ReferenceModule.self])
     defer { await session.close() }
 
-    let prepared = try await session.evaluate("""
-    import sys
-    from reference_fixture import Peer
-
-    holder = Peer()
-    child = Peer(17)
-    holder.retain(child)
-    values = [{"nested": [1]}]
-    holder.remember(values)
-    alias = values
-    nested = values[0]["nested"]
-
-    """)
-    #expect(prepared.end == .finished)
-
-    let error = try await #require(throws: Python::Failure.self) {
-        try await session.evaluate(
+    try await prepareReferences(in: session)
+    let error = try await expectPythonFailure(.exception(.valueError)) {
+        _ = try await session.evaluate(
             """
             del child
             replacement = holder.recall()
             assert replacement.value == 17
+
             nested.extend([2, 3])
             values.append(4)
             holder.remember(values)
@@ -477,10 +514,32 @@ func failedEvaluationKeepsPythonAndSwiftObjects() async throws {
             filename: "r2",
         )
     }
-    #expect(error.traceback?.contains("reference fixture") == true)
-    #expect(error.traceback?.contains("r2") == true)
+
+    let traceback = try #require(error.traceback)
+    #expect(traceback.contains("reference fixture"))
+    #expect(traceback.contains("r2"))
     #expect(error.output?.stdout == "diagnostic\n")
 
+    try await checkRetainedReferences(in: session)
+}
+
+private func prepareReferences(in session: Python::Session) async throws {
+    let prepared = try await session.evaluate("""
+    from reference_fixture import Peer
+
+    holder = Peer()
+    child = Peer(17)
+    holder.retain(child)
+
+    values = [{"nested": [1]}]
+    holder.remember(values)
+    alias = values
+    nested = values[0]["nested"]
+    """)
+    #expect(prepared.end == .finished)
+}
+
+private func checkRetainedReferences(in session: Python::Session) async throws {
     let retained = try await session.evaluate("""
     assert 'child' not in globals()
     assert holder.recall() is replacement and replacement.value == 17
@@ -506,6 +565,7 @@ func failedPublicationKeepsAnotherInterpreterAlive() async throws {
         await session.close()
         await other.close()
     }
+
     try await session.initialize()
 
     await #expect(throws: PublicationError.failed) {
@@ -521,10 +581,11 @@ func failedPublicationKeepsAnotherInterpreterAlive() async throws {
             },
         )
     }
-    let globals = try await session.evaluate("'speculative_thread' in globals()")
-    #expect(globals.output.stdout == "True\n")
+
+    try await expectStdout("True\n", from: "'speculative_thread' in globals()", in: session)
+
     await session.close()
-    #expect(try await other.evaluate("6 * 7").output.stdout == "42\n")
+    try await expectStdout("42\n", from: "6 * 7", in: other)
 }
 
 @Test(.timeLimit(.minutes(3)))
@@ -536,18 +597,19 @@ func evaluationWaitsForHostPublication() async throws {
     await #expect(throws: PublicationError.failed) {
         try await session.evaluate(
             "values.append(2)",
-            committing: { seal in
-                try seal.seal()
+            committing: { commit in
+                try commit.seal()
                 throw PublicationError.failed
             },
         )
     }
 
-    #expect(try await cancelDuringPublication(in: session, afterSealing: false).end == .stopped)
+    let cancelled = try await cancelDuringPublication(in: session, afterSealing: false)
+    #expect(cancelled.end == .stopped)
 
     try await checkDeadlineDuringPublication(in: session)
-
     #expect(try await session.evaluate("assert values == [1, 2, 3, 5]").end == .finished)
+
     let committed = try await cancelDuringPublication(in: session, afterSealing: true)
     #expect(committed.end == .finished)
     #expect(committed.output.stdout == "ready\n")
@@ -557,14 +619,15 @@ func evaluationWaitsForHostPublication() async throws {
 private func checkDeadlineDuringPublication(in session: Python::Session) async throws {
     let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let cancelledPublication = Mutex(false)
+
     let expired = try await runUntilInterrupted(whenReady: entered, delay: .milliseconds(500)) {
         try await session.evaluate(
             "values.append(5)",
-            committing: { seal in
+            committing: { commit in
                 entered.continuation.yield(())
                 defer { cancelledPublication.withLock { $0 = Task.isCancelled } }
                 try await Task.sleep(for: .seconds(1))
-                try seal.seal()
+                try commit.seal()
             },
         )
     }
@@ -576,34 +639,22 @@ private func cancelDuringPublication(
     in session: Python::Session,
     afterSealing: Bool,
 ) async throws -> Python::Execution {
-    let (entered, signal) = AsyncStream<Void>.makeStream()
-    let (resume, gate) = AsyncStream<Void>.makeStream()
-    defer {
-        signal.finish()
-        gate.finish()
-    }
-
+    let pause = ExecutionPause()
     let source = afterSealing ? "values.append(4); print('ready')" : "values.append(3)"
-    let evaluation = Task {
-        try await session.evaluate(
-            source,
-            committing: { seal in
-                if afterSealing {
-                    try seal.seal()
-                }
-                signal.yield(())
-                _ = await nextSignal(from: resume)
-                if !afterSealing {
-                    try seal.seal()
-                }
-            },
-        )
+    let evaluation = try await pause.runUntilPaused {
+        try await session.evaluate(source, committing: { commit in
+            if afterSealing {
+                try commit.seal()
+                await pause.suspend()
+            } else {
+                await pause.suspend()
+                try commit.seal()
+            }
+        })
     }
-    defer { evaluation.cancel() }
 
-    _ = await nextSignal(from: entered)
     evaluation.cancel()
-    gate.yield(())
+    pause.resume()
 
     return try await evaluation.value
 }

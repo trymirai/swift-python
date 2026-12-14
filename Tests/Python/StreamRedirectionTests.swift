@@ -71,22 +71,24 @@ func fileBackedStreamsAppendAndReadFromOffsets() async throws {
         #expect(await session.startupOutput?.stdout == "")
         #expect(try await readOutput(at: startup) == Array("initialized\n".utf8))
 
-        let execution = try await session.evaluate(
-            #"""
-            import logging, sys
+        func evaluateRedirected(_ source: String) async throws {
+            let execution = try await session.evaluate(source, redirecting: redirects)
+            #expect(execution.output.stdout.isEmpty)
+            #expect(execution.output.stderr.isEmpty)
+        }
 
-            print(input())
-            _ = sys.stdout.buffer.write(b"\x00\xff")
-            sys.stdout.flush()
-            print("HEAD" + "x" * \#(messageWidth) + "TAIL")
-            logger = logging.getLogger("streams-test")
-            logger.addHandler(logging.StreamHandler(sys.stderr))
-            logger.warning("first diagnostic")
-            """#,
-            redirecting: redirects,
-        )
-        #expect(execution.output.stdout.isEmpty)
-        #expect(execution.output.stderr.isEmpty)
+        try await evaluateRedirected(#"""
+        import logging, sys
+
+        print(input())
+        _ = sys.stdout.buffer.write(b"\x00\xff")
+        sys.stdout.flush()
+        print("HEAD" + "x" * \#(messageWidth) + "TAIL")
+
+        logger = logging.getLogger("streams-test")
+        logger.addHandler(logging.StreamHandler(sys.stderr))
+        logger.warning("first diagnostic")
+        """#)
 
         let firstBytes = try await readOutput(at: stdout)
         let text = "HEAD" + String(repeating: "x", count: messageWidth) + "TAIL\n"
@@ -94,12 +96,7 @@ func fileBackedStreamsAppendAndReadFromOffsets() async throws {
         #expect(firstBytes == expectedBytes)
         #expect(try await readOutput(at: stderr) == Array("first diagnostic\n".utf8))
 
-        let next = try await session.evaluate(
-            "print('next'); logger.warning('second diagnostic')",
-            redirecting: redirects,
-        )
-        #expect(next.output.stdout.isEmpty)
-        #expect(next.output.stderr.isEmpty)
+        try await evaluateRedirected("print('next'); logger.warning('second diagnostic')")
 
         let appended = try await readOutput(at: stdout, from: Int64(firstBytes.count))
         #expect(appended == Array("next\n".utf8))
@@ -192,7 +189,7 @@ func capturedStreamsRecoverAfterCloseAndReadEOFWithoutInput() async throws {
     sys.stdout.close()
     """)
     #expect(captured.output.stdout == String(repeating: "x", count: 131_072) + "\n")
-    #expect(try await session.evaluate("'alive'").output.stdout == "'alive'\n")
+    try await expectStdout("'alive'\n", from: "'alive'", in: session)
     await #expect(
         performing: {
             try await session.evaluate("sys.stderr.close(); input()")
@@ -206,25 +203,12 @@ func capturedStreamsRecoverAfterCloseAndReadEOFWithoutInput() async throws {
 @Test(.timeLimit(.minutes(1)))
 func readStreamsDuringExecution() async throws {
     try await withTemporaryDirectory { root in
-        let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let gate = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        defer {
-            entered.continuation.finish()
-            gate.continuation.finish()
-        }
-        let wait = Python::Module.Function("wait") { _ in
-            entered.continuation.yield(())
-            _ = await nextSignal(from: gate.stream)
-            try Task.checkCancellation()
-            return .none
-        }
-        let runtime = try await Python::Runtime()
-        let host = Python::Module("host", functions: [wait])
-        let session = try await runtime.session(moduleDefinitions: [host])
+        let pause = ExecutionPause()
+        let session = try await Python::Runtime().session(moduleDefinitions: [pause.module()])
         defer { await session.close() }
 
         let stdout = root.appending("stdout.log")
-        let evaluation = Task {
+        let evaluation = try await pause.runUntilPaused {
             try await session.evaluate(
                 """
                 import host
@@ -237,13 +221,11 @@ func readStreamsDuringExecution() async throws {
         }
         defer { evaluation.cancel() }
 
-        _ = try await #require(nextSignal(from: entered.stream))
-
         #expect(session.isRunning)
         let prefix = try await readOutput(at: stdout)
         #expect(prefix == Array("ready\n".utf8))
 
-        gate.continuation.yield(())
+        pause.resume()
         #expect(try await evaluation.value.output.stdout.isEmpty)
         let suffix = try await readOutput(at: stdout, from: Int64(prefix.count))
         #expect(suffix == Array("finished\n".utf8))
@@ -251,42 +233,37 @@ func readStreamsDuringExecution() async throws {
 }
 
 @Test(.timeLimit(.minutes(1)))
-func resumedPythonTasksCannotBorrowTheNextOperationsStreamsOrFileGrant() async throws {
+func resumedPythonTasksCannotBorrowTheNextOperationsStreams() async throws {
     try await withTemporaryDirectory { root in
         let input = root.appending("input")
         let output = root.appending("output")
         try await "current input\n".write(toFileAt: input)
 
-        let session = try await Python::Runtime().session(delegate: FileAccessDelegate { request in
-            request.path == input && request.scope as? String == "current"
-        })
+        let session = try await Python::Runtime().session()
         defer { await session.close() }
 
         try await session.set(input.string, forKey: "path")
         _ = try await session.evaluate("""
         import asyncio, sys
         gate = asyncio.get_running_loop().create_future()
+
         async def previous():
             await gate
             sys.stdout.buffer.write(b"old")
             print("old", file=sys.stderr)
             assert sys.stdin.readline() == "" and sys.stdin.buffer.read() == b""
-            try:
-                open(path).close()
-            except PermissionError:
-                return "denied"
-            return "leaked"
+
         task = asyncio.create_task(previous())
         await asyncio.sleep(0)
         """)
 
         _ = try await session.evaluate("""
         gate.set_result(None)
-        assert await task == "denied"
+        await task
         with open(path) as stream:
             assert stream.read() == "current input\\n"
         print(input())
-        """, scope: "current", redirecting: [.stdin: input, .stdout: output, .stderr: output])
+        """, redirecting: [.stdin: input, .stdout: output, .stderr: output])
         #expect(try await readOutput(at: output) == Array("current input\n".utf8))
     }
 }
@@ -295,34 +272,38 @@ func resumedPythonTasksCannotBorrowTheNextOperationsStreamsOrFileGrant() async t
 func endingAGenerationDrainsItsTasksAndAsyncGenerators(reset: Bool) async throws {
     try await withTemporaryDirectory { root in
         let log = root.appending("shutdown")
-        let session = try await Python::Runtime()
-            .session(delegate: FileAccessDelegate { $0.path == log })
+        let session = try await Python::Runtime().session()
         defer { await session.close() }
         try await session.set(log.string, forKey: "log_path")
         _ = try await session.evaluate("""
         import asyncio
         log = open(log_path, "w", buffering=1)
+
         async def numbers():
             try:
                 yield 1
                 yield 2
             finally:
                 log.write("generator closed\\n")
+
         async def wait():
             try:
                 await asyncio.get_running_loop().create_future()
             finally:
                 log.write("task cancelled\\n")
+
         pending = asyncio.create_task(wait())
         values = numbers()
         assert await anext(values) == 1
         """)
         _ = try await session.evaluate("assert await anext(values) == 2")
+
         if reset {
             try await session.reset()
         } else {
             await session.close()
         }
+
         let events = try await readText(at: log).split(separator: "\n").sorted()
         #expect(events == ["generator closed", "task cancelled"])
     }

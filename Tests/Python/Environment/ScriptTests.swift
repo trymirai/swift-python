@@ -14,13 +14,10 @@ import Testing
 private enum ScriptCancellation {
     @PythonFunction
     static func wait(_ context: Python::Context) async throws {
-        guard let entered = context.scope as? AsyncStream<Void>.Continuation else {
+        guard let pause = context.scope as? ExecutionPause else {
             throw Python::Failure(.valueError, message: "Missing script test signal.")
         }
-        let suspended = AsyncStream<Void>.makeStream()
-        defer { suspended.continuation.finish() }
-        entered.yield(())
-        for await _ in suspended.stream {}
+        await pause.suspend()
         try Task.checkCancellation()
     }
 }
@@ -76,7 +73,7 @@ func plainSessionAndScriptDoNotCreatePackageDirectories() async throws {
         let runtime = try await Python::Runtime(cacheDirectory: cache.string)
         let session = try await runtime.session()
         #expect(try await session.packages.installed().isEmpty)
-        #expect(try await session.evaluate("1 + 1").output.stdout == "2\n")
+        try await expectStdout("2\n", from: "1 + 1", in: session)
         await session.close()
 
         let script = root.appending("script.py")
@@ -96,59 +93,32 @@ func plainSessionAndScriptDoNotCreatePackageDirectories() async throws {
         #expect(execution.output.stdout.isEmpty)
         #expect(streamed.withLock { $0 } == "completed\n")
         #expect(try await readText(at: stdout) == "completed\n")
-        #expect(try await FileSystem.shared.info(forFileAt: cache) == nil)
+        try await expectFileType(nil, at: cache)
     }
 }
 
 @Test
-func scriptAuthorizationUsesTheApprovedSourceWithoutGrantingSiblingReads() async throws {
+func scriptUsesItsSuppliedPathAndCanReadSiblingFiles() async throws {
     try await withTemporaryDirectory { root in
         let script = root.appending("original.py")
-        let replacement = root.appending("replacement.py")
         let link = root.appending("script.py")
-        let sibling = root.appending("sibling.txt")
-        try await "private".write(toFileAt: sibling)
-        try await "raise AssertionError('unapproved source')\n".write(toFileAt: replacement)
+        try await "contents".write(toFileAt: root.appending("sibling.txt"))
         try await """
         import sys
-
-        assert __file__ == sys.argv[0]
-        assert __file__.endswith('/original.py')
-        try:
-            open(sys.argv[1]).close()
-        except PermissionError:
-            print('approved source')
-        else:
-            raise AssertionError('sibling read was granted')
+        from pathlib import Path
+        assert __file__ == sys.argv[0] == sys.argv[1]
+        print(Path(__file__).with_name("sibling.txt").read_text())
         """.write(toFileAt: script)
         try await FileSystem.shared.createSymbolicLink(at: link, withDestination: script)
 
-        let delegate = FileAccessDelegate { request in
-            #expect(request.scope as? String == "script access")
-            guard request.path.lastComponent == script.lastComponent else {
-                return false
-            }
-            #expect(request.operation == .open(mode: .readOnly, options: []))
-            #expect(request.exists)
-
-            // Change the link after the runtime has pinned the source.
-            try await FileSystem.shared.removeItem(at: link)
-            try await FileSystem.shared.createSymbolicLink(at: link, withDestination: replacement)
-            return true
-        }
         let runtime = try await Python::Runtime()
-        let result = try await runtime.run(
-            script: link.string,
-            scope: "script access",
-            arguments: [sibling.string],
-            delegate: delegate,
-        )
-        #expect(result.output.stdout == "approved source\n")
+        let result = try await runtime.run(script: link.string, arguments: [link.string])
+        #expect(result.output.stdout == "contents\n")
     }
 }
 
 @Test
-func deniedScriptSourceLeavesTheEnvironmentUntouched() async throws {
+func invalidScriptEncodingLeavesTheEnvironmentUntouched() async throws {
     try await withTemporaryDirectory { root in
         let script = root.appending("script.py")
         let environment = root.appending("environment")
@@ -157,14 +127,13 @@ func deniedScriptSourceLeavesTheEnvironmentUntouched() async throws {
         }
 
         let runtime = try await Python::Runtime()
-        await #expect(throws: Errno.permissionDenied) {
-            try await runtime.run(
+        try await expectPythonFailure(.runtime) {
+            _ = try await runtime.run(
                 script: script.string,
                 environmentDirectory: environment.string,
-                delegate: FileAccessDelegate { _ in false },
             )
         }
-        #expect(try await FileSystem.shared.info(forFileAt: environment) == nil)
+        try await expectFileType(nil, at: environment)
     }
 }
 
@@ -182,8 +151,10 @@ func scriptsReuseWheelFilesAndReleaseTemporaryEnvironments(asynchronous: Bool) a
             """
             from pathlib import Path
             import sampledep, sys
-            assert Path(sampledep.__file__).samefile(sys.argv[1])
-            assert not Path(sampledep.__file__).parents[1].joinpath("environment.json").exists()
+
+            dependency = Path(sampledep.__file__)
+            assert dependency.samefile(sys.argv[1])
+            assert not dependency.parents[1].joinpath("environment.json").exists()
             print("completed")
             """,
             named: "reuse.py",
@@ -224,9 +195,6 @@ private func checkWheelReuse(in fixture: ProjectFixture, script: String) async t
 
         try await fixture.withProject(
             environmentDirectory: fixture.root.appending("second-environment").string,
-            delegate: FileAccessDelegate { request in
-                request.path == FilePath(path) && request.operation == .metadata
-            },
         ) { second in
             try await second.set(path, forKey: "first_package")
             _ = try await second.evaluate("""
@@ -241,7 +209,7 @@ private func checkWheelReuse(in fixture: ProjectFixture, script: String) async t
 
         let cache = fixture.cacheDirectory
         #expect(try await ProjectFixture.directoryNames(at: cache.appending("wheels")).count == 2)
-        #expect(try await FileSystem.shared.info(forFileAt: cache.appending("installed")) == nil)
+        try await expectFileType(nil, at: cache.appending("installed"))
     }
 }
 
@@ -297,13 +265,14 @@ func scriptAwaitHonorsTaskCancellation() async throws {
         print("unexpected completion")
         """.write(toFileAt: script)
 
-        let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let pause = ExecutionPause()
+        defer { pause.finish() }
         let runtime = try await Python::Runtime()
 
-        let result = try await runUntilInterrupted(whenReady: entered) {
+        let result = try await runUntilInterrupted(whenReady: pause.entered) {
             try await runtime.run(
                 script: script.string,
-                scope: entered.continuation,
+                scope: pause,
                 modules: [ScriptCancellation.self],
             )
         }

@@ -12,7 +12,7 @@ public struct Context: Sendable {
     let references: Reference.Store
 
     let invocation: Invocation?
-    private(set) weak var execution: Session.Control?
+    private(set) weak var execution: Interpreter.Control?
     private(set) weak var streams: Session.Stream.Descriptors?
 
     init(storage: Interpreter.Storage) {
@@ -20,7 +20,7 @@ public struct Context: Sendable {
 
         let scope = PThread.Scope.current
         invocation = scope?.invocation
-        execution = storage.execution
+        execution = scope?.execution
         streams = scope?.streams
     }
 
@@ -28,8 +28,8 @@ public struct Context: Sendable {
         self.init(storage: try Interpreter.Storage.requireCurrent())
     }
 
-    /// Data supplied by the host for this execution.
-    public var scope: (any Sendable)? {
+    /// Host data for this execution. An expired export context returns nil.
+    public var scope: any Sendable? {
         guard invocation?.isActive != false else {
             return nil
         }
@@ -57,7 +57,11 @@ public struct Context: Sendable {
         try checkAccess()
         return try Object(encoding: value, in: self)
     }
+}
 
+// MARK: Context + Access checks
+
+extension Context {
     @discardableResult
     func checkAccess() throws -> Interpreter.Storage {
         try invocation?.checkActive()
@@ -79,13 +83,13 @@ public struct Context: Sendable {
     }
 
     @discardableResult
-    func checkExecution() throws -> Session.Control {
+    func checkExecution() throws -> Interpreter.Control {
         try invocation?.checkActive()
 
         guard let execution else {
             throw Failure.closed
         }
-        try execution.withAccess {}
+        try execution.checkAccess()
         return execution
     }
 

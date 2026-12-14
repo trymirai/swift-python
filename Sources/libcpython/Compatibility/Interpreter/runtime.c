@@ -1,39 +1,38 @@
 #include "../embedded.h"
 #include "../interpreter.h"
 
-static _Thread_local void *current_scope;
+static _Thread_local CPython_Scope current_scope;
 
-void *
-CPython_SetScope(void *scope)
+CPython_Scope
+CPython_SetScope(CPython_Scope scope)
 {
-    void *previous = current_scope;
+    CPython_Scope previous = current_scope;
     current_scope = scope;
     return previous;
+}
+
+bool
+CPython_InSession(void)
+{
+    return current_scope.context != NULL;
 }
 
 void *
 CPython_CurrentScope(void)
 {
     // An asyncio handle can belong to a previous operation on this same thread.
-    return CPython_HasOperationAccess() ? current_scope : NULL;
+    return CPython_HasOperationAccess() ? current_scope.context : NULL;
 }
 
-PyInterpreterView *
-CPython_NewInterpreterView(PyThreadState *state)
+CPython_Subprocesses *
+CPython_CurrentSubprocesses(void)
 {
-    PyEval_RestoreThread(state);
-    PyInterpreterView *view = PyInterpreterView_FromCurrent();
-    PyEval_SaveThread();
-    return view;
+    return current_scope.subprocesses;
 }
 
 PyStatus
 CPython_InitializeRuntime(void)
 {
-    if (CPython_InstallFileAudit() < 0) {
-        return PyStatus_Error("Unable to install the Python file audit hook.");
-    }
-
     PyConfig config;
     PyConfig_InitIsolatedConfig(&config);
 
@@ -44,10 +43,19 @@ CPython_InitializeRuntime(void)
     PyStatus status = CPython_Initialize(&config);
     PyConfig_Clear(&config);
 
+    // The first session may reuse this thread. Leave it detached from the main interpreter.
     if (PyThreadState_GetUnchecked() != NULL) {
-        PyEval_SaveThread();
+        CPython_DetachThreadState();
     }
     return status;
+}
+
+static inline void
+delete_main_thread_state(PyThreadState *state)
+{
+    // The process owns the main interpreter. Only the attachment belongs to us.
+    PyThreadState_Clear(state);
+    PyThreadState_DeleteCurrent();
 }
 
 static void
@@ -55,49 +63,60 @@ delete_bootstrap_state(PyThreadState *bootstrap, bool created_interpreter)
 {
     // Creation switches to the new GIL. Free the temporary state under the main GIL.
     if (created_interpreter) {
-        PyEval_SaveThread();
+        CPython_DetachThreadState();
     }
+
     if (PyThreadState_GetUnchecked() == NULL) {
-        PyEval_RestoreThread(bootstrap);
+        CPython_AttachThreadState(bootstrap);
     }
-    PyThreadState_Clear(bootstrap);
-    PyThreadState_DeleteCurrent();
+
+    delete_main_thread_state(bootstrap);
+}
+
+static PyStatus
+new_subinterpreter(PyThreadState *bootstrap, PyThreadState **state)
+{
+    // Keep fork disabled. CPython's child cleanup requires the main interpreter.
+    PyInterpreterConfig config = _PyInterpreterConfig_INIT;
+    config.allow_exec = 1;
+    config.allow_daemon_threads = 1;
+
+    CPython_AttachThreadState(bootstrap);
+    PyStatus status = Py_NewInterpreterFromConfig(state, &config);
+    delete_bootstrap_state(bootstrap, *state != NULL);
+    return status;
 }
 
 PyStatus
-CPython_NewThreadState(PyThreadState **state)
+CPython_NewThreadState(PyThreadState **state, bool use_main)
 {
     *state = NULL;
+    if (!Py_IsInitialized()) {
+        return PyStatus_Error("Initialize the Python runtime before creating an interpreter.");
+    }
 
     PyThreadState *bootstrap = PyThreadState_New(PyInterpreterState_Main());
     if (bootstrap == NULL) {
         return PyStatus_NoMemory();
     }
 
-    PyInterpreterConfig config = {
-        .use_main_obmalloc = 0,
-        .check_multi_interp_extensions = 1,
-        .gil = PyInterpreterConfig_OWN_GIL,
+    if (!use_main) {
+        return new_subinterpreter(bootstrap, state);
+    }
 
-        .allow_fork = 0,
-        .allow_exec = 0,
-        .allow_threads = 0,
-        .allow_daemon_threads = 0,
-    };
-
-    PyEval_RestoreThread(bootstrap);
-    PyStatus status = Py_NewInterpreterFromConfig(state, &config);
-
-    delete_bootstrap_state(bootstrap, *state != NULL);
-
-    return status;
+    *state = bootstrap;
+    return PyStatus_Ok();
 }
 
 void
-CPython_EndThreadState(PyThreadState *state)
+CPython_EndThreadState(void)
 {
-    CPython_AttachThreadState(state);
-    Py_EndInterpreter(state);
+    PyThreadState *state = PyThreadState_Get();
+    if (PyThreadState_GetInterpreter(state) == PyInterpreterState_Main()) {
+        delete_main_thread_state(state);
+    } else {
+        Py_EndInterpreter(state);
+    }
 }
 
 void
@@ -113,10 +132,8 @@ CPython_DetachThreadState(void)
 }
 
 uintptr_t
-CPython_InterpreterKey(PyThreadState *state)
+CPython_InterpreterKey(void)
 {
-    if (state == NULL) {
-        state = PyThreadState_GetUnchecked();
-    }
+    PyThreadState *state = PyThreadState_GetUnchecked();
     return state == NULL ? 0 : (uintptr_t)PyThreadState_GetInterpreter(state);
 }

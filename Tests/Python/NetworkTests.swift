@@ -140,8 +140,7 @@ func asyncioResolvesHostnamesAndPreservesSocketErrors() async throws {
 
 @Test(.timeLimit(.minutes(1)))
 func tlsConnectionsKeepTheirActualStateAfterErrors() async throws {
-    let denyFileAccess = FileAccessDelegate { _ in false }
-    try await withTLSConnection(serverDelegate: denyFileAccess) { client, serving in
+    try await withTLSConnection { client, serving in
         try await client.requireFailure(evaluating: """
         connection.sendall(b'ping')
         assert connection.recv(4) == b'PING'
@@ -239,12 +238,11 @@ private func expectReadInterruption(
 }
 
 private func withTLSConnection(
-    serverDelegate: (any Python::Session.Delegate)? = nil,
     _ test: @Sendable (Python::Session, Task<Python::Execution, any Error>) async throws -> Void,
 ) async throws {
     try await withTemporaryDirectory { root in
         let runtime = try await Python::Runtime()
-        let server = try await runtime.session(delegate: serverDelegate)
+        let server = try await runtime.session()
         let client = try await runtime.session()
         defer {
             await client.close()
@@ -277,25 +275,26 @@ private func startTLSServer(
     try await session.set(key.string, forKey: "key_path")
 
     let started = AsyncStream<Int>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    @Sendable
+    func reportPort(_ stream: Python::Output.Stream, _ text: String) {
+        guard stream == .stdout else {
+            return
+        }
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let port = Int(line) {
+            started.continuation.yield(port)
+        }
+    }
+
     let task = Task {
         defer { started.continuation.finish() }
         return try await withHostDeadline(.seconds(15)) {
-            try await session.evaluate(tlsServerSource) { stream, text in
-                guard stream == .stdout else {
-                    return
-                }
-                let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let port = Int(line) {
-                    started.continuation.yield(port)
-                }
-            }
+            try await session.evaluate(tlsServerSource, reportPort)
         }
     }
 
     do {
-        var iterator = started.stream.makeAsyncIterator()
-        let value = await iterator.next()
-        let port = try #require(value)
+        let port = try await #require(nextSignal(from: started.stream))
         return (port, task)
     } catch {
         task.cancel()

@@ -15,6 +15,17 @@ public extension _PImported where Self: Encodable {
     borrowing func object(in context: borrowing Context) throws -> Object {
         try context.encode(self)
     }
+
+    // The generic entry point lets generated setters borrow noncopyable values.
+    @_documentation(visibility: internal)
+    func _pSetInstanceProperty<Value: Encodable & ~Copyable>(
+        _ value: borrowing Value,
+        forKey name: String,
+    ) throws {
+        try CurrentContext.run { context in
+            try object(in: context).set(value, forAttribute: name)
+        }
+    }
 }
 
 public extension _PImported where Self: Decodable {
@@ -36,13 +47,14 @@ public extension _PImported where Self: Decodable {
         arguments: [any Encodable & Sendable],
         keywords: [(String, any Encodable & Sendable)],
     ) async throws -> Self where Self: Sendable {
-        let call = ImportedCall<Session.Transfer<Self>>(
+        let call = ImportedCall<Self>(
             .imported(Self.self),
+            name: nil,
             arguments: arguments,
             keywords: keywords,
-            as: Self.self,
+            decode: { try $0.decode(as: Self.self) },
         )
-        return try await call.value(in: session).take()
+        return try await call.value(in: session)
     }
 }
 
@@ -56,7 +68,8 @@ public extension _PImported {
     ) throws -> Result {
         try CurrentContext.run { context in
             let type = try pythonClass(in: context)
-            return try decode(type(methodNamed: name)(arguments: arguments, keywords: keywords))
+            let method = try type(methodNamed: name)
+            return try decode(method(arguments: arguments, keywords: keywords))
         }
     }
 
@@ -80,7 +93,6 @@ public extension _PImported {
         }
     }
 
-    /// Verifies the imported class before retaining the decoded instance.
     @_documentation(visibility: internal)
     static func _pDecodeReference(from decoder: borrowing Decoder) throws -> Reference {
         let object = try decoder.object()

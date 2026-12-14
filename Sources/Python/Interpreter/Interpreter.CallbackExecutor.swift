@@ -2,17 +2,13 @@
 //  Created by Anton Spivak
 //
 
-internal import libcpython
 internal import NIOCore
 import Synchronization
-internal import SystemPackage
 
 // MARK: - Interpreter.CallbackExecutor
 
 extension Interpreter {
-    /// Runs the bodies of asynchronous Swift functions called by Python.
-    /// A body can synchronously call back into Python and occupy its thread while
-    /// waiting for the session delegate. The dispatcher and delegate run independently.
+    // Nested exports need a free worker while the caller waits synchronously for Python.
     final class CallbackExecutor: TaskExecutor {
         private let workers: Workers
 
@@ -39,8 +35,13 @@ private extension Interpreter.CallbackExecutor {
 
         private struct State {
             var jobs: CircularBuffer<Work> = .init()
+
             var count = 0
             var busy = 0
+
+            var needsWorker: Bool {
+                jobs.count > count - busy
+            }
         }
 
         // Two callbacks can make progress independently even on a single-core host.
@@ -56,10 +57,11 @@ private extension Interpreter.CallbackExecutor {
         func submit(_ work: @escaping Work) {
             state.withLock { state in
                 state.jobs.append(work)
-                if state.jobs.count > state.count - state.busy, state.count < limit {
+                if state.needsWorker, state.count < limit {
                     // Existing workers drain the queue if another thread cannot be started.
                     try? startWorker(in: &state)
                 }
+
                 // The event coalesces signals. Wake the first worker for a new batch.
                 if state.jobs.count == 1 {
                     ready.signal()
@@ -72,14 +74,9 @@ private extension Interpreter.CallbackExecutor {
         }
 
         private func startWorker(in state: inout State) throws {
-            let context = unsafe Unmanaged.passRetained(self).toOpaque()
-            let status = unsafe CPython_StartThread({ pointer in
+            unsafe try PThread.start(retaining: self) { pointer in
                 unsafe Workers.runThread(pointer)
                 return nil
-            }, context)
-            guard status == 0 else {
-                unsafe Unmanaged<Workers>.fromOpaque(context).release()
-                throw Errno(rawValue: status)
             }
             state.count += 1
         }
@@ -93,25 +90,27 @@ private extension Interpreter.CallbackExecutor {
         }
 
         private func run() {
-            while true {
-                ready.wait()
-                let work: Work? = state.withLock { state in
-                    guard let work = state.jobs.popFirst() else {
-                        // stop() woke us with an empty queue. Wake the next worker to exit.
-                        ready.signal()
-                        return nil
-                    }
-                    if !state.jobs.isEmpty {
-                        ready.signal()
-                    }
-                    state.busy += 1
-                    return work
-                }
-                guard let work else {
-                    return
-                }
+            while let work = nextJob() {
                 work()
                 state.withLock { $0.busy -= 1 }
+            }
+        }
+
+        private func nextJob() -> Work? {
+            ready.wait()
+
+            return state.withLock { state in
+                guard let work = state.jobs.popFirst() else {
+                    // stop() wakes one worker. Pass the signal on so the others can exit.
+                    ready.signal()
+                    return nil
+                }
+
+                if !state.jobs.isEmpty {
+                    ready.signal()
+                }
+                state.busy += 1
+                return work
             }
         }
     }

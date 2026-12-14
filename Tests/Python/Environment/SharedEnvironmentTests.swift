@@ -15,10 +15,8 @@ func sharedPreparationKeepsSourcesAndSessionStateIndependent() async throws {
         let packages = try environmentPackagesDirectory(in: resources)
 
         #expect(resources.paths.directory == fixture.preparations.appending(resources.fingerprint))
-        #expect(try await FileSystem.shared
-            .info(forFileAt: resources.paths.manifestFile)?
-            .type == .regular)
-        #expect(try await FileSystem.shared.info(forFileAt: resources.paths.lockFile) == nil)
+        try await expectFileType(.regular, at: resources.paths.manifestFile)
+        try await expectFileType(nil, at: resources.paths.lockFile)
         #expect(packages.starts(with: cache.environmentsDirectory))
 
         let first = try await fixture.runtime.session(
@@ -26,6 +24,7 @@ func sharedPreparationKeepsSourcesAndSessionStateIndependent() async throws {
             module: ProjectFixture.projectModule,
         )
         defer { await first.close() }
+
         let second = try await fixture.runtime.session(resources)
         defer { await second.close() }
 
@@ -38,7 +37,7 @@ func sharedPreparationKeepsSourcesAndSessionStateIndependent() async throws {
         await first.close()
 
         try await expectAnswer(41, in: second)
-        #expect(try await FileSystem.shared.info(forFileAt: packages)?.type == .directory)
+        try await expectFileType(.directory, at: packages)
     }
 }
 
@@ -46,26 +45,13 @@ func sharedPreparationKeepsSourcesAndSessionStateIndependent() async throws {
 func concurrentSharedPreparationsPublishCompleteSources(_ separateRuntimes: Bool) async throws {
     try await ProjectFixture.withFixture { fixture in
         let other = separateRuntimes ? try await fixture.rebuildRuntime() : fixture.runtime
-        let results = try await withThrowingTaskGroup(
-            of: Python::Runtime.ProjectResources.self,
-        ) { group in
-            for index in 0 ..< 8 {
-                let runtime = index.isMultiple(of: 2) ? fixture.runtime : other
-                group.addTask { try await fixture.prepareResources(using: runtime) }
-            }
-
-            return try await group.reduce(into: [Python::Runtime.ProjectResources]()) {
-                results, resources in
-                results.append(resources)
-            }
-        }
+        let results = try await fixture.prepareConcurrently(with: other)
 
         #expect(Set(results.map(\.fingerprint)).count == 1)
         #expect(Set(results.map(\.paths)).count == 1)
+
         for resources in results {
-            try await withSession(fixture.runtime.session(resources)) { session in
-                try await expectAnswer(41, in: session)
-            }
+            try await expectAnswer(41, from: resources, using: fixture.runtime)
         }
     }
 }
@@ -89,21 +75,22 @@ func sharedPreparationReopensOfflineAndRepairsEnvironment(
         let packages = try environmentPackagesDirectory(in: cached)
         try await FileSystem.shared.removeItem(at: packages.removingLastComponent())
         if removeUnpackedWheel {
-            let paths = try await runtime.paths
-            let digest = try #require(
-                try await ProjectFixture.directoryNames(at: paths.wheelsDirectory).first,
-            )
-            try await FileSystem.shared.removeItem(
-                at: paths.wheelPackagesDirectory(digest: digest.string),
-            )
+            try await removeFirstUnpackedWheel(in: runtime.paths)
         }
-        let repaired = try await fixture.prepareResources(using: runtime)
 
-        try await withSession(runtime.session(repaired)) { session in
-            try await expectAnswer(41, in: session)
-        }
+        let repaired = try await fixture.prepareResources(using: runtime)
+        try await expectAnswer(41, from: repaired, using: runtime)
     }
 }
+
+private func removeFirstUnpackedWheel(in paths: Python::Runtime.Paths) async throws {
+    let digests = try await ProjectFixture.directoryNames(at: paths.wheelsDirectory)
+    let digest = try #require(digests.first)
+    let packages = paths.wheelPackagesDirectory(digest: digest.string)
+    try await FileSystem.shared.removeItem(at: packages)
+}
+
+// MARK: - Dependencies and source precedence
 
 @Test(.timeLimit(.minutes(1)))
 func sharedDependencyUpdatesKeepOlderSourcesUsable() async throws {
@@ -124,7 +111,7 @@ func sharedDependencyUpdatesKeepOlderSourcesUsable() async throws {
             try await expectAnswer(41, in: first)
         }
 
-        try await fixture.write("sampleextra==1\n", to: "project/requirements.txt")
+        try await fixture.writeRequirements("sampleextra==1\n")
         let changed = try await fixture.prepareResources()
         #expect(changed.fingerprint != old.fingerprint)
 
@@ -162,7 +149,7 @@ func sharedPreparationKeepsProjectSourcePrecedence(_ explicit: Bool) async throw
 @Test(.timeLimit(.minutes(1)))
 func sharedPreparationMergesWheelsExtendingOnePythonPackage() async throws {
     try await ProjectFixture.withFixture { fixture in
-        try await fixture.write("sampledep>=1\nsampleplugin==1\n", to: "project/requirements.txt")
+        try await fixture.writeRequirements("sampledep>=1\nsampleplugin==1\n")
         let resources = try await fixture.prepareResources()
 
         try await withSession(fixture.runtime.session(resources)) { session in
@@ -175,11 +162,29 @@ func sharedPreparationMergesWheelsExtendingOnePythonPackage() async throws {
     }
 }
 
+@Test
+func preparedSessionsReuseRequirementsUntilExplicitResolution() async throws {
+    try await ProjectFixture.withFixture { fixture in
+        let resources = try await fixture.prepareResources()
+        try await fixture.writeRequirements("???")
+
+        try await withSession(fixture.runtime.session(resources)) { session in
+            try await expectAnswer(41, in: session)
+
+            try await session.reset()
+            await #expect(throws: (any Error).self) {
+                try await session.packages.resolve()
+            }
+        }
+    }
+}
+
 @Test(.timeLimit(.minutes(1)))
 func mutableSessionPackagesDoNotChangeSharedPreparation() async throws {
     try await ProjectFixture.withFixture { fixture in
         let resources = try await fixture.prepareResources()
         let original = try await fixture.readManifest(at: resources.paths.manifestFile)
+
         let session = try await fixture.runtime.session(
             resources,
             environmentDirectory: fixture.environment,
@@ -188,13 +193,7 @@ func mutableSessionPackagesDoNotChangeSharedPreparation() async throws {
 
         #expect(try await session.packages.install(requirements: ["sampleextra"]) == .applied)
 
-        let paths = try #require(await session.paths)
-        #expect(paths.directory == fixture.environmentRoot)
-        #expect(try await FileSystem.shared.info(forFileAt: paths.manifestFile)?.type == .regular)
-        #expect(try await FileSystem.shared.info(forFileAt: paths.lockFile)?.type == .regular)
-        #expect(try await FileSystem.shared
-            .info(forFileAt: paths.packagesDirectory(for: .a))?
-            .type == .directory)
+        try await checkMutableEnvironment(of: session, in: fixture)
 
         try await expectStdout(
             "9\n",
@@ -212,19 +211,29 @@ func mutableSessionPackagesDoNotChangeSharedPreparation() async throws {
     }
 }
 
+private func checkMutableEnvironment(
+    of session: Python::Session,
+    in fixture: ProjectFixture,
+) async throws {
+    let paths = try #require(await session.paths)
+    #expect(paths.directory == fixture.environmentRoot)
+    try await expectFileType(.regular, at: paths.manifestFile)
+    try await expectFileType(.regular, at: paths.lockFile)
+    try await expectFileType(.directory, at: paths.packagesDirectory(for: .a))
+}
+
+// MARK: - Failed publication
+
 @MainActor
 @Test(.timeLimit(.minutes(1)))
 func cancelledSharedPreparationLeavesPublishedSourcesUnchanged() async throws {
     try await ProjectFixture.withFixture { fixture in
         let initial = try await fixture.prepareResources()
-        let manifest = initial.paths.manifestFile
-        let bytes = try await fixture.readManifest(at: manifest)
-
-        let task = Task { @MainActor in try await fixture.prepareResources(update: true) }
-        task.cancel()
-
-        await #expect(throws: CancellationError.self) { try await task.value }
-        #expect(try await fixture.readManifest(at: manifest) == bytes)
+        try await fixture.expectUnchangedManifest(of: initial) {
+            let task = Task { @MainActor in try await fixture.prepareResources(update: true) }
+            task.cancel()
+            await #expect(throws: CancellationError.self) { try await task.value }
+        }
     }
 }
 
@@ -232,19 +241,15 @@ func cancelledSharedPreparationLeavesPublishedSourcesUnchanged() async throws {
 func failedSharedUpdateKeepsPublishedSources() async throws {
     try await ProjectFixture.withFixture { fixture in
         let resources = try await fixture.prepareResources()
-        let manifest = resources.paths.manifestFile
-        let bytes = try await fixture.readManifest(at: manifest)
-
-        try await fixture.takeIndexOffline()
-        await #expect(throws: (any Swift::Error).self) {
-            try await fixture.prepareResources(update: true)
+        try await fixture.expectUnchangedManifest(of: resources) {
+            try await fixture.takeIndexOffline()
+            await #expect(throws: (any Swift::Error).self) {
+                try await fixture.prepareResources(update: true)
+            }
         }
-        #expect(try await fixture.readManifest(at: manifest) == bytes)
 
         let cached = try await fixture.prepareResources()
-        try await withSession(fixture.runtime.session(cached)) { session in
-            try await expectAnswer(41, in: session)
-        }
+        try await expectAnswer(41, from: cached, using: fixture.runtime)
     }
 }
 
@@ -252,140 +257,172 @@ func failedSharedUpdateKeepsPublishedSources() async throws {
 func sharedPackageCollisionsDoNotPublishIncompleteSources() async throws {
     try await ProjectFixture.withFixture { fixture in
         let resources = try await fixture.prepareResources()
-        let manifest = resources.paths.manifestFile
-        let bytes = try await fixture.readManifest(at: manifest)
-
-        try await fixture.addConflictingDependency()
-        try await fixture.write("sampledep>=1\nsampleconflict==1\n", to: "project/requirements.txt")
-        let error = try await #require(throws: (any Swift::Error).self) {
-            try await fixture.prepareResources()
+        try await fixture.expectUnchangedManifest(of: resources) {
+            try await fixture.addConflictingDependency()
+            try await fixture.writeRequirements("sampledep>=1\nsampleconflict==1\n")
+            let error = try await #require(throws: (any Swift::Error).self) {
+                try await fixture.prepareResources()
+            }
+            #expect(String(describing: error).lowercased().contains("collision"))
         }
-        #expect(String(describing: error).lowercased().contains("collision"))
-        #expect(try await fixture.readManifest(at: manifest) == bytes)
 
-        try await fixture.write("sampledep>=1\n", to: "project/requirements.txt")
+        try await fixture.writeRequirements("sampledep>=1\n")
         let cached = try await fixture.prepareResources()
         #expect(cached.fingerprint == resources.fingerprint)
     }
 }
+
+// MARK: - Package cache
 
 @Test(.timeLimit(.minutes(1)))
 func sharedEnvironmentsReuseWheelUnpacks() async throws {
     try await ProjectFixture.withFixture { fixture in
         let original = try await fixture.prepareResources()
         let paths = try await fixture.runtime.paths
-        let digests = try await ProjectFixture.directoryNames(at: paths.wheelsDirectory)
-        #expect(digests.count == 2)
-        var dependency: FilePath?
-        for digest in digests {
-            let directory = paths.wheelDirectory(digest: digest.string)
-            let entries = try await ProjectFixture.directoryNames(at: directory)
-            let archives = entries.filter { $0.string.hasSuffix(".whl") }
-            let archive = try #require(archives.first)
-            #expect(archives.count == 1)
-            let expected: Set<String> = if archive.string.hasPrefix("sampledep-") {
-                [archive.string, "site-packages", "data"]
-            } else {
-                [archive.string, "site-packages"]
-            }
-            #expect(Set(entries.map(\.string)) == expected)
-            let packages = paths.wheelPackagesDirectory(digest: digest.string)
-            #expect(try await FileSystem.shared.info(forFileAt: packages)?.type == .directory)
-            if archive.string.hasPrefix("sampledep-") {
-                dependency = packages.appending("sampledep/__init__.py")
-                let data = try await [UInt8](
-                    contentsOf: directory.appending("data/share/sampledep.txt"),
-                    maximumSizeAllowed: .unlimited,
-                )
-                #expect(data == Array("embedded asset".utf8))
-            }
-        }
-        let cachedFile = try #require(dependency)
-        #expect(try await FileSystem.shared
-            .info(forFileAt: paths.cacheDirectory.appending("installed")) == nil)
-        #expect(try await FileSystem.shared
-            .info(forFileAt: paths.cacheDirectory.appending("prepared")) == nil)
+        let cachedFile = try await checkUnpackedWheels(in: paths)
 
-        let delegate = FileAccessDelegate { $0.path.starts(with: fixture.root) }
-        let first = try await fixture.runtime.session(original, delegate: delegate)
+        let first = try await fixture.runtime.session(original)
         defer { await first.close() }
-        try await first.set(cachedFile.string, forKey: "cached_file")
-        _ = try await first.evaluate("""
-        from pathlib import Path
-        assert Path(sampledep.__file__).samefile(cached_file)
-        assert not Path(sampledep.__file__).is_symlink()
-        """)
+        try await checkCachedDependency([cachedFile], in: first)
 
-        try await fixture.write(
-            "sampledep>=1\nsampleextra==1\n",
-            to: "project/requirements.txt",
-        )
+        try await fixture.writeRequirements("sampledep>=1\nsampleextra==1\n")
         let expanded = try await fixture.prepareResources()
         let originalPackages = try environmentPackagesDirectory(in: original)
         let expandedPackages = try environmentPackagesDirectory(in: expanded)
         #expect(originalPackages != expandedPackages)
 
-        let second = try await fixture.runtime.session(expanded, delegate: delegate)
+        let second = try await fixture.runtime.session(expanded)
         defer { await second.close() }
-        try await second.set(cachedFile.string, forKey: "cached_file")
-        try await second.set(
-            originalPackages.appending("sampledep/__init__.py").string,
-            forKey: "original_file",
-        )
-        _ = try await second.evaluate("""
-        from pathlib import Path
-        assert Path(sampledep.__file__).samefile(cached_file)
-        assert Path(sampledep.__file__).samefile(original_file)
-        assert not Path(sampledep.__file__).is_symlink()
-        """)
+        let originalFile = originalPackages.appending("sampledep/__init__.py")
+        try await checkCachedDependency([cachedFile, originalFile], in: second)
     }
+}
+
+private func checkUnpackedWheels(in paths: Python::Runtime.Paths) async throws -> FilePath {
+    let digests = try await ProjectFixture.directoryNames(at: paths.wheelsDirectory)
+    #expect(digests.count == 2)
+
+    var dependency: FilePath?
+    for digest in digests {
+        let directory = paths.wheelDirectory(digest: digest.string)
+        let packages = paths.wheelPackagesDirectory(digest: digest.string)
+        if let module = try await checkWheelContents(at: directory, packages: packages) {
+            dependency = module
+        }
+    }
+
+    for name in ["installed", "prepared"] {
+        let path = paths.cacheDirectory.appending(name)
+        try await expectFileType(nil, at: path)
+    }
+    return try #require(dependency)
+}
+
+private func checkWheelContents(
+    at directory: FilePath,
+    packages: FilePath,
+) async throws -> FilePath? {
+    let entries = try await ProjectFixture.directoryNames(at: directory)
+    let archives = entries.filter { $0.string.hasSuffix(".whl") }
+    let archive = try #require(archives.first)
+    #expect(archives.count == 1)
+
+    let isDependency = archive.string.hasPrefix("sampledep-")
+    var expected: Set<String> = [archive.string, "site-packages"]
+    if isDependency {
+        expected.insert("data")
+    }
+    #expect(Set(entries.map(\.string)) == expected)
+
+    try await expectFileType(.directory, at: packages)
+    guard isDependency else {
+        return nil
+    }
+
+    let data = try await [UInt8](
+        contentsOf: directory.appending("data/share/sampledep.txt"),
+        maximumSizeAllowed: .unlimited,
+    )
+    #expect(data == Array("embedded asset".utf8))
+    return packages.appending("sampledep/__init__.py")
+}
+
+private func checkCachedDependency(
+    _ paths: [FilePath],
+    in session: Python::Session,
+) async throws {
+    try await session.set(paths.map(\.string), forKey: "cached_files")
+    _ = try await session.evaluate("""
+    from pathlib import Path
+
+    dependency = Path(sampledep.__file__)
+    assert not dependency.is_symlink()
+    for path in cached_files:
+        assert dependency.samefile(path)
+    """)
 }
 
 @Test(.timeLimit(.minutes(1)))
 func packageCacheClearsWheelArtifactsAndSharedEnvironments() async throws {
     try await ProjectFixture.withFixture { fixture in
         let resources = try await fixture.prepareResources()
-        let manifest = try await fixture.readManifest(at: resources.paths.manifestFile)
         let paths = try await fixture.runtime.paths
-        let files = FileSystem.shared
-        let wheelStaging = paths.wheelStagingDirectory(
-            digest: String(repeating: "a", count: 64),
-            identifier: "abcdefgh",
-        )
-        let environmentStaging = paths.environmentStagingDirectory(
-            identifier: String(repeating: "b", count: 32),
-        )
-        for directory in [wheelStaging, environmentStaging] {
-            try await files.createDirectory(at: directory, withIntermediateDirectories: true)
-        }
-        for directory in [paths.wheelsDirectory, paths.environmentsDirectory] {
+        try await createPartialInstallations(in: paths)
+
+        let caches = [paths.wheelsDirectory, paths.environmentsDirectory]
+        for directory in caches {
             try await "keep".write(toFileAt: directory.appending("keep.txt"))
         }
 
-        try await Python::Runtime.clearPackageCache(at: paths.cacheDirectory.string)
-        #expect(try await ProjectFixture.directoryNames(at: paths.wheelsDirectory) == ["keep.txt"])
-        #expect(try await ProjectFixture
-            .directoryNames(at: paths.environmentsDirectory) == ["keep.txt"])
-        #expect(try await fixture.readManifest(at: resources.paths.manifestFile) == manifest)
+        try await fixture.expectUnchangedManifest(of: resources) {
+            try await Python::Runtime.clearPackageCache(at: paths.cacheDirectory.string)
+        }
+
+        for directory in caches {
+            #expect(try await ProjectFixture.directoryNames(at: directory) == ["keep.txt"])
+        }
+    }
+}
+
+private func createPartialInstallations(in paths: Python::Runtime.Paths) async throws {
+    let wheelStaging = paths.wheelStagingDirectory(
+        digest: String(repeating: "a", count: 64),
+        identifier: "abcdefgh",
+    )
+    let environmentStaging = paths.environmentStagingDirectory(
+        identifier: String(repeating: "b", count: 32),
+    )
+    for directory in [wheelStaging, environmentStaging] {
+        try await FileSystem.shared.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+        )
     }
 }
 
 private extension ProjectFixture {
-    var preparations: FilePath {
-        root.appending("shared")
+    func expectUnchangedManifest(
+        of resources: Python::Runtime.ProjectResources,
+        sourceLocation: SourceLocation = #_sourceLocation,
+        _ operation: () async throws -> Void,
+    ) async throws {
+        let path = resources.paths.manifestFile
+        let original = try await readManifest(at: path)
+        try await operation()
+        #expect(try await readManifest(at: path) == original, sourceLocation: sourceLocation)
     }
 
-    func prepareResources(
-        using runtime: Python::Runtime? = nil,
-        packages: [Python::Runtime.PackageSource] = [],
-        update: Bool = false,
-    ) async throws -> Python::Runtime.ProjectResources {
-        try await (runtime ?? self.runtime).prepare(
-            project: project,
-            in: preparations.string,
-            packages: packages,
-            update: update,
-        )
+    func prepareConcurrently(
+        with other: Python::Runtime,
+    ) async throws -> [Python::Runtime.ProjectResources] {
+        try await withThrowingTaskGroup(of: Python::Runtime.ProjectResources.self) { group in
+            for index in 0 ..< 8 {
+                let runtime = index.isMultiple(of: 2) ? self.runtime : other
+                group.addTask { try await prepareResources(using: runtime) }
+            }
+
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
     }
 }
 
@@ -403,6 +440,17 @@ private func environmentPackagesDirectory(
 
 private func expectAnswer(
     _ value: Int,
+    from resources: Python::Runtime.ProjectResources,
+    using runtime: Python::Runtime,
+    sourceLocation: SourceLocation = #_sourceLocation,
+) async throws {
+    try await withSession(runtime.session(resources)) { session in
+        try await expectAnswer(value, in: session, sourceLocation: sourceLocation)
+    }
+}
+
+private func expectAnswer(
+    _ value: Int,
     in session: Python::Session,
     sourceLocation: SourceLocation = #_sourceLocation,
 ) async throws {
@@ -412,14 +460,4 @@ private func expectAnswer(
         in: session,
         sourceLocation: sourceLocation,
     )
-}
-
-private func expectStdout(
-    _ expected: String,
-    from source: String,
-    in session: Python::Session,
-    sourceLocation: SourceLocation = #_sourceLocation,
-) async throws {
-    let execution = try await session.evaluate(source)
-    #expect(execution.output.stdout == expected, sourceLocation: sourceLocation)
 }

@@ -4,7 +4,8 @@
 
 // MARK: - Managed
 
-/// Holds an exported instance's Python wrapper and resolves it on the owning session.
+/// Retains the exported instance's Python wrapper until the session resets or closes.
+/// Resolving the instance after either operation throws.
 public struct Managed<Instance: _PClass>: Sendable {
     private let session: Session
     private let reference: Reference
@@ -12,16 +13,19 @@ public struct Managed<Instance: _PClass>: Sendable {
     public init(_ instance: borrowing Instance) throws {
         let context = try Context()
         session = try context.requireSession()
-        reference = try context.encode(instance).retain(in: context)
+        reference = try context.encode(instance).decode(as: Reference.self)
     }
 
     public func callAsFunction<Result: Sendable & ~Copyable>(
         _ body: @Sendable (borrowing Instance) throws -> Result,
     ) async throws -> Result {
         try await session.enqueue(generation: reference.storage.references) { context in
-            let instance = try context.object(reference).decode(as: Instance.self)
-            return try body(instance)
+            try body(resolve(in: context))
         }
+    }
+
+    private func resolve(in context: borrowing Context) throws -> Instance {
+        try context.object(reference).decode(as: Instance.self)
     }
 }
 
@@ -32,8 +36,9 @@ public extension Managed where Instance: Sendable {
     ) async throws -> Result {
         let instance = try await session
             .enqueue(generation: reference.storage.references) { context in
-                try context.object(reference).decode(as: Instance.self)
+                try resolve(in: context)
             }
+
         defer { withExtendedLifetime(reference) {} }
         return try await body(instance)
     }

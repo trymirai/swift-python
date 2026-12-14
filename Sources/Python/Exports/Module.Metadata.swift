@@ -6,43 +6,64 @@
 
 extension Module {
     struct Plan {
+        typealias ClassBindings = [String: (module: String, name: String)]
+
+        let classBindings: ClassBindings
         let metadata: [Metadata]
+
+        // Python sends the index in this table back to ExportDispatcher.
         let functions: [Function]
 
-        init(_ modules: [Module]) {
+        init(_ modules: [Module]) throws {
+            // A signature can refer to a class declared in a later module.
+            let bindings = try Self.bindings(for: modules)
             var functions = [Function]()
 
-            func add(_ function: Function) -> Metadata.Function {
+            func addFunction(_ function: Function) throws -> Metadata.Function {
                 let id = Function.ID(rawValue: functions.count)
                 functions.append(function)
-                return Metadata.Function(value: function, id: id)
+                return try Metadata.Function(function, id: id, bindings: bindings)
             }
 
-            func addProperty(_ property: Module.Class.Property) -> Metadata.Property {
-                Metadata.Property(
+            func addProperty(_ property: Module.Class.Property) throws -> Metadata.Property {
+                try Metadata.Property(
                     value: property,
-                    getter: add(property.getter),
-                    setter: property.setter.map(add),
+                    getter: addFunction(property.getter),
+                    setter: property.setter.map(addFunction),
                 )
             }
 
-            func addClass(_ type: Module.Class) -> Metadata.Class {
-                Metadata.Class(
+            func addClass(_ type: Module.Class) throws -> Metadata.Class {
+                try Metadata.Class(
                     value: type,
-                    initializer: type.initializer.map(add),
-                    methods: type.methods.map(add),
+                    initializer: type.initializer.map(addFunction),
+                    methods: type.methods.map(addFunction),
                     properties: type.properties.map(addProperty),
                 )
             }
 
-            metadata = modules.map { module in
-                Metadata(
+            metadata = try modules.map { module in
+                try Metadata(
                     module: module,
-                    functions: module.functions.map(add),
+                    functions: module.functions.map(addFunction),
                     classes: module.classes.map(addClass),
                 )
             }
             self.functions = functions
+            self.classBindings = bindings
+        }
+
+        private static func bindings(for modules: [Module]) throws -> ClassBindings {
+            var bindings = ClassBindings()
+            for module in modules {
+                for type in module.classes {
+                    guard bindings[type.key] == nil else {
+                        throw Catalog.duplicateClass()
+                    }
+                    bindings[type.key] = (module.name, type.name)
+                }
+            }
+            return bindings
         }
     }
 }
@@ -105,6 +126,23 @@ extension Module.Metadata {
     struct Function {
         let value: Module.Function
         let id: Module.Function.ID
+
+        let returnAnnotation: _ExportFunction.Annotation?
+        let parameters: [Parameter]
+
+        init(
+            _ function: Module.Function,
+            id: Module.Function.ID,
+            bindings: Module.Plan.ClassBindings,
+        ) throws {
+            self.value = function
+            self.id = id
+
+            self.parameters = try function.parameters.compactMap { parameter in
+                try Parameter(parameter, bindings: bindings)
+            }
+            self.returnAnnotation = try function.returnAnnotation?.resolved(in: bindings)
+        }
     }
 }
 
@@ -121,12 +159,9 @@ extension Module.Metadata.Function: Encodable {
 
         try encoder.encode(value.name, at: 0)
         try encoder.encode(value.documentation, at: 1)
-        try encoder.encode(value.returnAnnotation, at: 2)
+        try encoder.encode(returnAnnotation, at: 2)
         try encoder.encode(isAsynchronous, at: 3)
 
-        let parameters = value.parameters
-            .filter { !$0.isInjected }
-            .map(Module.Metadata.Parameter.init(value:))
         try encoder.encode(parameters, at: 4)
         try encoder.encode(value.usesSwiftBinding, at: 5)
         try encoder.encode(id.rawValue, at: 6)
@@ -135,9 +170,19 @@ extension Module.Metadata.Function: Encodable {
 
 // MARK: - Module.Metadata.Parameter
 
-private extension Module.Metadata {
+extension Module.Metadata {
     struct Parameter {
         let value: Module.Function.Parameter
+        let annotation: _ExportFunction.Annotation?
+
+        init?(_ parameter: Module.Function.Parameter, bindings: Module.Plan.ClassBindings) throws {
+            // Swift supplies injected arguments. Python never sees them in the signature.
+            guard !parameter.isInjected else {
+                return nil
+            }
+            self.value = parameter
+            self.annotation = try parameter.annotation?.resolved(in: bindings)
+        }
     }
 }
 
@@ -146,7 +191,7 @@ private extension Module.Metadata {
 extension Module.Metadata.Parameter: Encodable {
     func encode(to encoder: inout Encoder) throws {
         try encoder.encode(value.name, at: 0)
-        try encoder.encode(value.annotation, at: 1)
+        try encoder.encode(annotation, at: 1)
         try encoder.encode(!value.defaultValue.isRequired, at: 2)
         try encoder.encode(value.defaultValue.literal, at: 3)
     }

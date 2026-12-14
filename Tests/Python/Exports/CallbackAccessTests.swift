@@ -37,10 +37,12 @@ private enum CallbackAccess {
         let year = try date.year
         try counter.$value { $0 + 1 }
         await Task.yield()
+
         let month = try date.month
         try await python.set(year, forKey: "callback_year")
         let saved = try await python.get("callback_year", as: Int.self)
         try await python.remove("callback_year")
+
         let created = try Python::DateTime(year: year, month: month, day: 1, in: python)
         let path = try Python::Path("reports/today.txt", in: python)
         guard try path.name == "today.txt", try created.day == 1, saved == year else {
@@ -107,16 +109,7 @@ private enum CallbackAccess {
     @PythonFunction
     static func expired(_ python: Python::Context) async throws -> Bool {
         let capture: EscapedCallback = try requireScope(python, message: "Missing escaped task.")
-        guard let task = capture.task.withLock({ $0 }) else {
-            throw Python::Failure(.valueError, message: "Missing escaped task.")
-        }
-        capture.gate.continuation.finish()
-        do {
-            _ = try await task.value
-            return false
-        } catch let error as Python::Failure where error.kind == .closed {
-            return true
-        }
+        return try await capture.isExpired()
     }
 
     @PythonFunction("escape_sync")
@@ -193,12 +186,8 @@ private final class RetainedCallback: Sendable {
 private final class EscapedCallback: Sendable {
     let session: Python::Session?
 
-    let gate: (
-        stream: AsyncStream<Void>,
-        continuation: AsyncStream<Void>.Continuation,
-    ) = AsyncStream<Void>.makeStream()
-
-    let task: Mutex<Task<Int, any Swift::Error>?> = .init(nil)
+    private let gate: ExecutionPause.Signal = AsyncStream.makeStream()
+    private let task: Mutex<Task<Int, any Swift::Error>?> = .init(nil)
 
     init(session: Python::Session? = nil) {
         self.session = session
@@ -210,6 +199,20 @@ private final class EscapedCallback: Sendable {
             return try operation()
         }
         self.task.withLock { $0 = task }
+    }
+
+    func isExpired() async throws -> Bool {
+        guard let pending = task.withLock({ $0 }) else {
+            throw Python::Failure(.valueError, message: "Missing escaped task.")
+        }
+
+        gate.continuation.finish()
+        do {
+            _ = try await pending.value
+            return false
+        } catch let error as Python::Failure where error.kind == .closed {
+            return true
+        }
     }
 }
 
@@ -291,62 +294,50 @@ func nativeCallbackMutationsRemainAfterFailure() async throws {
     #expect(result.end == .finished)
 }
 
-// MARK: - CallbackAccessDelegate
-
-private actor CallbackAccessDelegate: Python::Session.Delegate {
-    private let allowed: Bool
-
-    private(set) var requests: [Python::Session.FileAccessRequest] = []
-
-    init(allowed: Bool) {
-        self.allowed = allowed
-    }
-
-    func shouldAllowFileAccess(_ request: Python::Session.FileAccessRequest) async throws -> Bool {
-        await Task.yield()
-        requests.append(request)
-        return allowed
-    }
-}
-
-@Test(.timeLimit(.minutes(1)), arguments: [true, false])
-func nativeCallbackAccessUsesTheFileDelegate(allowed: Bool) async throws {
-    try await withTemporaryDirectory { directory in
-        let file = directory.appending("callback.txt")
-        try await "callback contents".write(toFileAt: file)
-        let delegate = CallbackAccessDelegate(allowed: allowed)
-        let runtime = try await Python::Runtime()
-        let session = try await runtime.session(modules: [CallbackAccess.self], delegate: delegate)
-        defer { await session.close() }
-        try await session.set(file.string, forKey: "filename")
-        try await session.set(allowed ? "callback contents" : "denied", forKey: "expected")
+@Test(.timeLimit(.minutes(1)))
+func concurrentImportedFileReadsPreserveTheEventLoop() async throws {
+    try await withCallbackFile("callback.txt", contents: "callback contents") { session in
         let result = try await session.evaluate(
             """
             import asyncio
             from callback_access import read_text
             from pathlib import Path
+
             loop = asyncio.get_running_loop()
+            limit = asyncio.Semaphore(3)
+
             class CallbackPath(Path):
                 def read_text(self):
                     assert asyncio.get_running_loop() is loop
                     return super().read_text()
-            limit = asyncio.Semaphore(3)
+
             async def read_one():
                 async with limit:
-                    try:
-                        return await read_text(CallbackPath(filename))
-                    except PermissionError:
-                        return "denied"
+                    return await read_text(CallbackPath(filename))
+
             values = await asyncio.gather(*(read_one() for _ in range(128)))
-            assert values == [expected] * 128
+            assert values == ["callback contents"] * 128
             """,
             scope: "foreign callback",
         )
         #expect(result.end == .finished)
+    }
+}
 
-        let reads = await delegate.requests.filter { $0.path == file }
-        #expect(reads.contains { $0.scope as? String == "foreign callback" })
-        #expect(reads.count == 128)
+private func withCallbackFile(
+    _ name: String,
+    contents: String,
+    _ test: @Sendable (Python::Session) async throws -> Void,
+) async throws {
+    try await withTemporaryDirectory { directory in
+        let file = directory.appending(name)
+        try await contents.write(toFileAt: file)
+
+        let session = try await Python::Runtime().session(modules: [CallbackAccess.self])
+        defer { await session.close() }
+
+        try await session.set(file.string, forKey: "filename")
+        try await test(session)
     }
 }
 
@@ -374,53 +365,34 @@ private func evaluateWithSerialCaller(
     try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 2) { group in
         let caller = SerialCallerExecutor(group.next())
         let pending = Task(executorPreference: caller, operation: operation)
+
         // The second loop can signal interruption even when the caller's thread is blocked.
         let watchdog = group.next().scheduleTask(in: .seconds(10)) { pending.cancel() }
         defer { watchdog.cancel() }
-        return try await withTaskCancellationHandler(
-            operation: {
-                try await pending.value
-            },
-            onCancel: {
-                pending.cancel()
-            },
-        )
+
+        return try await withTaskCancellationHandler {
+            try await pending.value
+        } onCancel: {
+            pending.cancel()
+        }
     }
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [true, false])
-func synchronousImportedFileAccessFinishesWithASerialCaller(allowed: Bool) async throws {
-    try await withTemporaryDirectory { directory in
-        let file = directory.appending("serial.txt")
-        try await "contents".write(toFileAt: file)
-        let delegate = CallbackAccessDelegate(allowed: allowed)
-        let session = try await Python::Runtime().session(
-            modules: [CallbackAccess.self],
-            delegate: delegate,
-        )
-        defer { await session.close() }
-        try await session.set(file.string, forKey: "filename")
-        try await session.set(allowed, forKey: "allowed")
+@Test(.timeLimit(.minutes(1)))
+func synchronousImportedFileAccessFinishesWithASerialCaller() async throws {
+    try await withCallbackFile("serial.txt", contents: "contents") { session in
         let result = try await evaluateWithSerialCaller {
             try await session.evaluate(
                 """
                 from callback_access import read_text_sync
                 from pathlib import Path
-                try:
-                    contents = await read_text_sync(Path(filename))
-                except PermissionError:
-                    assert not allowed
-                else:
-                    assert allowed and contents == 'contents'
+                assert await read_text_sync(Path(filename)) == 'contents'
                 """,
                 scope: "serial caller",
             )
         }
         #expect(result.end == .finished)
-        let requests = await delegate.requests.filter { $0.path == file }
-        #expect(requests.count == 1)
-        #expect(requests.first?.scope as? String == "serial caller")
-        #expect(try await session.evaluate("6 * 7").output.stdout == "42\n")
+        try await expectStdout("42\n", from: "6 * 7", in: session)
     }
 }
 
@@ -429,15 +401,18 @@ func synchronousImportedMethodsCanReenterAsyncSwiftExports() async throws {
     let session = try await Python::Runtime().session(modules: [CallbackAccess.self])
     defer { await session.close() }
     try await session.initialize()
+
     let result = try await evaluateWithSerialCaller {
         try await session.evaluate("""
         import asyncio
         from callback_access import spin
 
         returned = []
+
         class Runner:
             def __init__(self, depth):
                 self.depth = depth
+
             def spin(self):
                 if self.depth:
                     asyncio.run(spin(Runner(self.depth - 1)))
@@ -498,7 +473,7 @@ func synchronousSwiftExportsUseTaskCancellation() async throws {
         )
     }
     #expect(result.end == .stopped)
-    #expect(try await session.evaluate("6 * 7").output.stdout == "42\n")
+    try await expectStdout("42\n", from: "6 * 7", in: session)
 }
 
 @Test
@@ -542,9 +517,11 @@ func nativeCallbackStreamsCloseEvenWhenItsContextIsRetained() async throws {
             """
             import sys
             from callback_access import hold, spin
+
             class Writer:
                 def spin(self):
                     print("native output")
+
             await hold(sys.stdout.fileno())
             await spin(Writer())
             """,
@@ -557,10 +534,7 @@ func nativeCallbackStreamsCloseEvenWhenItsContextIsRetained() async throws {
         let descriptor = FileDescriptor(rawValue: Int32(retained.descriptor))
         try expectDescriptorReleased(descriptor, for: output)
 
-        let bytes = try await FileSystem.shared.withFileHandle(forReadingAt: output) { handle in
-            try await handle.readChunk(fromAbsoluteOffset: 0, length: .bytes(1024))
-        }
-        #expect(Array(bytes.readableBytesView) == Array("native output\n".utf8))
+        #expect(try await readText(at: output) == "native output\n")
     }
 }
 

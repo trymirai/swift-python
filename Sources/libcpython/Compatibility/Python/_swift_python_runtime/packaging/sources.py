@@ -83,8 +83,6 @@ def _extract_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, destination
     path = archive_member_path(info.filename)
     if path is None or not path.parts:
         raise ValueError(f"Invalid package archive path: {info.filename!r}")
-    if path.suffix.lower() in (".so", ".dylib", ".pyd", ".dll"):
-        raise ImportError("Embedded archives support Python code and resources only")
 
     target = destination / path
     if info.is_dir():

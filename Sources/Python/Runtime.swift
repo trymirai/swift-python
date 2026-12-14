@@ -4,35 +4,20 @@
 
 // MARK: - Runtime
 
-/// A handle to the process-wide embedded Python runtime.
+/// Creates Python sessions and manages shared package resources.
+///
+/// Sessions and scripts run with the calling process's file permissions.
+/// The host is responsible for running untrusted code in a restricted process.
 public struct Runtime: Sendable {
     let packaging: Environment.Service.Lazy
-    let options: Options
 
-    private static let startup: Task<Void, any Swift::Error> = .detached {
-        let session = Session(
-            executor: try Interpreter.Executor(),
-            directory: nil,
-            importPaths: [],
-            modules: [],
-        )
-        try await session.initializeRuntime()
-    }
-
-    /// Creates a runtime with immutable application packages and a shared wheel cache.
+    /// Shares the wheel cache and application packages across sessions. Explicit package
+    /// sources and custom indexes are validated here. The default installer opens on demand.
     public init(
         packages: [PackageSource] = [],
         cacheDirectory: String? = nil,
         packageIndex: String = "https://pypi.org/simple/",
-        options: Options = [],
     ) async throws {
-        #if !(os(macOS) || os(Linux) || targetEnvironment(macCatalyst))
-        if options.contains(.subprocesses) {
-            throw Failure("Python subprocesses are unavailable on this platform.")
-        }
-        #endif
-        try await Self.initialize()
-
         let packages = try packages.map { try $0.resolved() }
         let cache = try cacheDirectory.map(Path.init)
         let packaging = Environment.Service.Lazy(
@@ -42,12 +27,12 @@ public struct Runtime: Sendable {
                 packageIndex: packageIndex,
             ),
         )
+
         if !packages.isEmpty || packageIndex != "https://pypi.org/simple/" {
             _ = try await packaging.open()
         }
 
         self.packaging = packaging
-        self.options = options
     }
 
     /// Creates a runtime using the host's explicit package-cache paths.
@@ -55,17 +40,11 @@ public struct Runtime: Sendable {
         packages: [PackageSource] = [],
         paths: Paths,
         packageIndex: String = "https://pypi.org/simple/",
-        options: Options = [],
     ) async throws {
         try await self.init(
             packages: packages,
             cacheDirectory: paths.cacheDirectory.string,
             packageIndex: packageIndex,
-            options: options,
         )
-    }
-
-    static func initialize() async throws {
-        try await startup.value
     }
 }

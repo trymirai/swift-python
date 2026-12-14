@@ -13,227 +13,228 @@ extension Environment {
         using packaging: Service.Lazy,
         update: Bool,
     ) async throws -> Runtime.ProjectResources {
-        let environment = Environment(
-            directory: nil,
-            projectDirectory: project,
-            requirements: [],
-            sessionPackages: packages,
-            packaging: packaging,
+        let (service, configuration, sources) = try await packaging.open(
+            project: project,
+            packages: packages,
         )
-        let (service, configuration) = try await environment.open()
-        let baseSources = environment.sessionPackages.map(\.source)
+        let baseSources = sources.map(\.source)
 
-        return try await service.withSharedPreparation { execution in
+        return try await service.withSharedPreparation { interruption in
+            let preparation = SharedPreparation(
+                service: service,
+                configuration: configuration,
+                interruption: interruption,
+            )
+            return try await preparation.prepare(
+                project: project,
+                in: directory.file,
+                baseSources: baseSources,
+                update: update,
+            )
+        }
+    }
+}
+
+// MARK: - Environment.SharedPreparation
+
+private extension Environment {
+    // Resolution, staging and publication share one reservation and cancellation scope.
+    struct SharedPreparation {
+        let service: Service
+        let configuration: Configuration
+        let interruption: Interruption
+
+        func prepare(
+            project: Runtime.Path,
+            in directory: FilePath,
+            baseSources: [Runtime.PackageSource],
+            update: Bool,
+        ) async throws -> Runtime.ProjectResources {
             let requirements = try await service.projectRequirements(
                 at: project,
-                execution: execution,
+                interruption: interruption,
             )
-            let fingerprint = try await service.request(
+            let fingerprint = try await request(
                 .resolutionFingerprint(requirements: requirements, base: configuration.base),
-                execution: execution,
             )
+            let paths = Runtime.Paths.preparation(in: directory, fingerprint: fingerprint)
 
-            let paths = Runtime.Paths.preparation(in: directory.file, fingerprint: fingerprint)
-            let previous = try await readSharedManifest(
-                at: paths.manifestFile,
+            let sitePackages = try await preparePackages(
+                at: paths,
                 fingerprint: fingerprint,
-                abi: configuration.abi,
-                using: service,
-            )
-
-            let (manifest, sitePackages) = try await resolveShared(
                 requirements: requirements,
-                previous: previous,
-                configuration: configuration,
                 update: update,
-                using: service,
-                execution: execution,
             )
-
-            if previous != manifest {
-                try await publishShared(manifest, at: paths, using: service, execution: execution)
-            }
 
             var sources = baseSources
             if let sitePackages {
+                // The resolved versions take precedence over the project's own sources.
                 sources.insert(.directory(sitePackages.string), at: 0)
             }
-
             return Runtime.ProjectResources(
                 project: project,
+                requirements: requirements,
+                abi: configuration.abi,
                 sources: sources,
                 fingerprint: fingerprint,
                 paths: paths,
             )
         }
-    }
 
-    private static func readSharedManifest(
-        at file: FilePath,
-        fingerprint: String,
-        abi: [String],
-        using service: Service,
-    ) async throws -> Manifest? {
-        let manifest = try await readManifest(at: file, using: service, as: Manifest.self)
-        guard let manifest else {
-            return nil
+        private func preparePackages(
+            at paths: Runtime.Paths.Environment,
+            fingerprint: String,
+            requirements: [String],
+            update: Bool,
+        ) async throws -> FilePath? {
+            let previous = try await loadManifest(at: paths.manifestFile, fingerprint: fingerprint)
+            let (manifest, sitePackages) = try await resolve(
+                requirements: requirements,
+                previous: previous,
+                update: update,
+            )
+            if previous != manifest {
+                try await publish(manifest, at: paths)
+            }
+            return sitePackages
         }
 
-        guard
-            manifest.abi == abi,
-            manifest.fingerprint == fingerprint,
-            manifest.local.isEmpty
-        else {
-            throw Failure("Invalid shared package preparation: \(file)")
-        }
-        return manifest
-    }
-
-    private static func resolveShared(
-        requirements: [String],
-        previous: Manifest?,
-        configuration: Configuration,
-        update: Bool,
-        using service: Service,
-        execution: Session.Control,
-    ) async throws -> (manifest: Manifest, sitePackages: FilePath?) {
-        let cache = configuration.paths
-        let installed = previous?.packages ?? [:]
-
-        let cached = try await sharedPackagesDirectory(
-            for: installed,
-            in: cache,
-            using: service,
-            execution: execution,
-        )
-        let fingerprint: String? = if let cached, try await !hasEnvironmentDirectory(at: cached) {
-            // Resolve from retained wheel records when the assembled directory is missing.
-            nil
-        } else {
-            previous?.fingerprint
+        private func request<Reply: Decodable & Sendable>(
+            _ request: Service.Request<Reply>,
+        ) async throws -> Reply {
+            try await service.request(request, interruption: interruption)
         }
 
-        let preparation = try await service.request(
-            .prepare(
+        private func resolve(
+            requirements: [String],
+            previous: Manifest?,
+            update: Bool,
+        ) async throws -> (manifest: Manifest, sitePackages: FilePath?) {
+            let installed = previous?.packages ?? [:]
+            let cached = try await packagesDirectory(for: installed)
+
+            // A missing directory forces a rebuild from the saved wheel records.
+            var fingerprint = previous?.fingerprint
+            if let cached, try await !hasEnvironmentDirectory(at: cached) {
+                fingerprint = nil
+            }
+
+            let preparation = try await request(.prepare(
                 requirements: requirements,
                 base: configuration.base,
                 installed: installed,
                 fingerprint: fingerprint,
                 update: update,
-            ),
-            execution: execution,
-        )
+            ))
 
-        switch preparation {
-        case .unchanged:
-            guard let previous else {
-                throw Failure("A shared preparation returned no package records.")
+            switch preparation {
+            case .unchanged:
+                guard let previous else {
+                    throw Failure("A shared preparation returned no package records.")
+                }
+                return (previous, cached)
+            case let .resolved(resolution):
+                return try await assemble(resolution)
+            case .requiresReset:
+                throw Failure("Shared dependency preparation unexpectedly requires a reset.")
             }
-            return (previous, cached)
-        case let .resolved(resolution):
-            return try await assembleShared(
-                resolution,
-                configuration: configuration,
+        }
+
+        private func assemble(
+            _ resolution: Preparation.Resolution,
+        ) async throws -> (manifest: Manifest, sitePackages: FilePath?) {
+            let manifest = Manifest(abi: configuration.abi).updating(
+                local: [:],
+                resolution: resolution,
+            )
+            let sitePackages = try await packagesDirectory(for: manifest.packages)
+            if let sitePackages {
+                try await stageFiles(resolution, at: sitePackages)
+            }
+            return (manifest, sitePackages)
+        }
+
+        // MARK: Shared package files
+
+        private func packagesDirectory(
+            for packages: [String: InstalledPackage],
+        ) async throws -> FilePath? {
+            guard !packages.isEmpty else {
+                return nil
+            }
+
+            let digest = try await request(.packageFingerprint(packages))
+            return configuration.paths.environmentPackagesDirectory(digest: digest)
+        }
+
+        private func stageFiles(
+            _ resolution: Preparation.Resolution,
+            at sitePackages: FilePath,
+        ) async throws {
+            guard try await !hasEnvironmentDirectory(at: sitePackages) else {
+                return
+            }
+
+            let target = sitePackages.removingLastComponent()
+            let staged = configuration.paths.environmentStagingDirectory(
+                identifier: identifier(),
+            )
+            defer { await discard(staged) }
+
+            try await stagePackages(resolution, in: staged, interruption: interruption)
+            try interruption.check()
+
+            do {
+                try await FileSystem.shared.moveItem(at: staged, to: target)
+            } catch let error as FileSystemError {
+                // Another runtime may have published the same immutable wheel set.
+                guard try await hasEnvironmentDirectory(at: sitePackages) else {
+                    throw error
+                }
+            }
+        }
+
+        private func hasEnvironmentDirectory(at path: FilePath) async throws -> Bool {
+            try await FileSystem.shared.info(forFileAt: path)?.type == .directory
+        }
+
+        // MARK: Manifest validation and publication
+
+        private func loadManifest(
+            at file: FilePath,
+            fingerprint: String,
+        ) async throws -> Manifest? {
+            let manifest = try await readManifest(at: file, using: service, as: Manifest.self)
+            guard let manifest else {
+                return nil
+            }
+
+            guard
+                manifest.abi == configuration.abi,
+                manifest.fingerprint == fingerprint,
+                manifest.local.isEmpty
+            else {
+                throw Failure("Invalid shared package preparation: \(file)")
+            }
+            return manifest
+        }
+
+        private func publish(
+            _ manifest: Manifest,
+            at paths: Runtime.Paths.Environment,
+        ) async throws {
+            try await createStorageDirectory(at: paths.directory)
+
+            let staged = paths.stagedManifestFile(identifier: identifier())
+            defer { try? unlinkIfPresent(staged) }
+
+            try await publishManifest(
+                manifest,
+                stagingAt: staged,
+                to: paths.manifestFile,
                 using: service,
-                execution: execution,
-            )
-        case .requiresReset:
-            throw Failure("Shared dependency preparation unexpectedly requires a reset.")
-        }
-    }
-
-    private static func assembleShared(
-        _ resolution: Preparation.Resolution,
-        configuration: Configuration,
-        using service: Service,
-        execution: Session.Control,
-    ) async throws -> (manifest: Manifest, sitePackages: FilePath?) {
-        let manifest = Manifest(abi: configuration.abi).updating(local: [:], resolution: resolution)
-        let cache = configuration.paths
-        let sitePackages = try await sharedPackagesDirectory(
-            for: manifest.packages,
-            in: cache,
-            using: service,
-            execution: execution,
-        )
-
-        if let sitePackages {
-            try await stageSharedFiles(
-                resolution,
-                at: sitePackages,
-                in: cache,
-                execution: execution,
+                interruption: interruption,
             )
         }
-        return (manifest, sitePackages)
-    }
-
-    private static func sharedPackagesDirectory(
-        for packages: [String: InstalledPackage],
-        in cache: Runtime.Paths,
-        using service: Service,
-        execution: Session.Control,
-    ) async throws -> FilePath? {
-        guard !packages.isEmpty else {
-            return nil
-        }
-
-        let digest = try await service.request(.packageFingerprint(packages), execution: execution)
-        return cache.environmentPackagesDirectory(digest: digest)
-    }
-
-    private static func stageSharedFiles(
-        _ resolution: Preparation.Resolution,
-        at sitePackages: FilePath,
-        in cache: Runtime.Paths,
-        execution: Session.Control,
-    ) async throws {
-        guard try await !hasEnvironmentDirectory(at: sitePackages) else {
-            return
-        }
-
-        let target = sitePackages.removingLastComponent()
-        let staged = cache.environmentStagingDirectory(identifier: identifier())
-        defer { await discard(staged) }
-
-        let paths = Runtime.Paths.Environment(directory: staged)
-        try await stageFiles(
-            resolution,
-            into: paths.temporaryPackagesDirectory,
-            execution: execution,
-        )
-        try execution.checkInterruption()
-
-        do {
-            try await FileSystem.shared.moveItem(at: staged, to: target)
-        } catch let error as FileSystemError {
-            // Another runtime may have published the same immutable wheel set.
-            guard try await hasEnvironmentDirectory(at: sitePackages) else {
-                throw error
-            }
-        }
-    }
-
-    private static func hasEnvironmentDirectory(at path: FilePath) async throws -> Bool {
-        try await FileSystem.shared.info(forFileAt: path)?.type == .directory
-    }
-
-    private static func publishShared(
-        _ manifest: Manifest,
-        at paths: Runtime.Paths.Environment,
-        using service: Service,
-        execution: Session.Control,
-    ) async throws {
-        try await createStorageDirectory(at: paths.directory)
-        let staged = paths.stagedManifestFile(identifier: identifier())
-        defer { try? unlinkIfPresent(staged) }
-
-        try await publishManifest(
-            manifest,
-            stagingAt: staged,
-            to: paths.manifestFile,
-            using: service,
-            execution: execution,
-        )
     }
 }

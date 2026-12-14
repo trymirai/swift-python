@@ -28,7 +28,7 @@ public macro PythonExportedModule(
 )
 public macro PythonExportedClass(
     _ name: String? = nil,
-    module: (any ModuleHost.Type)? = nil,
+    module: any ModuleHost.Type? = nil,
     documentation: String? = nil,
 ) = #externalMacro(module: "PythonMacros", type: "PythonExportedClassMacro")
 
@@ -61,11 +61,12 @@ public macro PythonImportedClass(
 ) = #externalMacro(module: "PythonMacros", type: "PythonImportedClassMacro")
 
 /// Exports a Swift implementation or binds a throwing signature to a Python method.
-/// An exported function can receive a Context as its first unlabeled argument.
-/// An imported function declares a throwing signature with no body. Unlabeled
-/// arguments are positional and labels supply Python keywords. An async
-/// instance method runs on the object's owning session or within its current Swift export.
-/// An async class method can take an explicit session when called from Swift.
+///
+/// An exported function can receive a `Context` as its first unlabeled argument.
+///
+/// Declare imported functions without a body. Unlabeled arguments are positional and
+/// labels supply Python keywords. Async instance methods run on the object's session
+/// or within its current Swift export. Async class methods can take an explicit session.
 @attached(peer, names: overloaded, prefixed(__p_))
 public macro PythonFunction(
     _ name: String? = nil,
@@ -76,10 +77,12 @@ public macro PythonFunction(
 )
 
 /// Binds a Swift initializer to a Python class constructor.
+///
 /// On an imported type, declare a throwing initializer without a body. End its parameters
 /// with `in context: Context` for synchronous access or `in session: Session` for an
 /// `async throws` initializer on the session's event loop. Other parameters follow the same
 /// positional and keyword argument rules as `@PythonFunction`.
+///
 /// On an exported class, provide the synchronous initializer body. It can receive a `Context`.
 @attached(peer, names: prefixed(__p_))
 public macro PythonInit(documentation: String? = nil) = #externalMacro(
@@ -87,12 +90,32 @@ public macro PythonInit(documentation: String? = nil) = #externalMacro(
     type: "PythonInitMacro",
 )
 
-/// Binds a property in the direction selected by its enclosing Python macro.
-/// An imported property has a throwing getter and a dollar-prefixed method for Swift writes.
+/// Controls which side of a Python binding can write the property.
+public enum PropertyAccess: Sendable {
+    /// Imported properties expose a getter. Exports follow the Swift declaration.
+    case inferred
+    case readOnly
+    case readWrite
+}
+
+/// Imported properties have a throwing getter. Use `access: .readWrite` to generate
+/// a throwing Swift writer such as `$name(_:)`. It accepts a new value or a transform
+/// of the current value.
+///
+/// On exports, `.readOnly` hides the setter from Python. Swift can still initialize
+/// Python-backed storage. A projected `.readWrite` property needs a visible Swift setter.
 @attached(peer, names: prefixed(__p_), prefixed(`$`))
 public macro PythonProperty(
     _ name: String? = nil,
-    isReadOnly: Bool = false,
+    access: PropertyAccess = .inferred,
+    documentation: String? = nil,
+) = #externalMacro(module: "PythonMacros", type: "PythonPropertyMacro")
+
+/// Compatibility overload for `isReadOnly:`. Imported properties require a Boolean literal.
+@attached(peer, names: prefixed(__p_), prefixed(`$`))
+public macro PythonProperty(
+    _ name: String? = nil,
+    isReadOnly: Bool,
     documentation: String? = nil,
 ) = #externalMacro(module: "PythonMacros", type: "PythonPropertyMacro")
 
