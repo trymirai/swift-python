@@ -15,13 +15,38 @@ public struct Reference: Sendable {
         self.storage = storage
     }
 
+    init(builtin: BuiltinType) throws {
+        self = try CurrentContext.run { context in
+            let builtins = try context.import(module: "builtins")
+            return try builtins.value(forAttribute: builtin.rawValue).decode()
+        }
+    }
+
     /// Accesses the object synchronously inside its session or a Swift export.
     /// Async Swift exports attach their interpreter for the duration of this call.
     public borrowing func callAsFunction<Result: ~Copyable>(
         _ body: (borrowing Object) throws -> Result,
     ) throws -> Result {
+        try self { object, _ in try body(object) }
+    }
+
+    /// Borrows the object and its context for the same synchronous access.
+    public borrowing func callAsFunction<Result: ~Copyable>(
+        _ body: (borrowing Object, borrowing Context) throws -> Result,
+    ) throws -> Result {
+        try withContext { context in
+            try context.checkAccess()
+            return try body(retained(in: context), context)
+        }
+    }
+
+    // Some conversions need the reference's interpreter without loading the object.
+    borrowing func withContext<Result: ~Copyable>(
+        _ body: (borrowing Context) throws -> Result,
+    ) throws -> Result {
         try CurrentContext.run { context in
-            try body(resolve(in: context))
+            try context.references.requireSameGeneration(as: storage.references)
+            return try body(context)
         }
     }
 
@@ -37,7 +62,13 @@ public struct Reference: Sendable {
         scopedTo owner: borrowing Owner,
     ) throws -> Object {
         try references.requireSameGeneration(as: storage.references)
+        return try retained(in: owner)
+    }
 
+    @_lifetime(borrow owner)
+    private func retained<Owner: ~Copyable & ~Escapable>(
+        in owner: borrowing Owner,
+    ) throws -> Object {
         let pointer = unsafe try storage.pointer()
         return unsafe Object.retaining(pointer, in: owner)
     }

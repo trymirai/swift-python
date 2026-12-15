@@ -1,5 +1,5 @@
 // Keep sys.implementation and extension discovery aligned with the selected ABI.
-#include "abi.h"
+#include "CPythonABI.h"
 #define MULTIARCH CPYTHON_MULTIARCH
 #define VPATH ""
 #define ABIFLAGS ""

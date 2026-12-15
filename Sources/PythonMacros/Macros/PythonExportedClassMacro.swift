@@ -47,13 +47,6 @@ extension PythonExportedClassMacro: MemberMacro {
         }
 
         let documentation = attribute.documentationSource
-        let initializers = declaration.memberBlock.members.count {
-            $0.decl.as(InitializerDeclSyntax.self)?.attributes.attribute(named: "PythonInit") != nil
-        }
-        guard initializers <= 1 else {
-            throw MacroExpansionErrorMessage("Select at most one PythonInit per concrete class.")
-        }
-
         let registration = ExportRegistration(
             name: "class",
             definition:

@@ -61,7 +61,7 @@ struct PythonPropertyMacro: PeerMacro {
             \(owner).self, name: \(property.pythonNameSource),
             documentation: \(attribute.documentationSource),
             annotation: \(property.projectedAnnotationSource),
-            getter: { \(prefix)\(receiver).\(property.swiftSpelling) })
+            getter: { Python::_ExportFunction.projected(\(prefix)\(receiver).\(property.swiftSpelling)) })
         """
         return [registration(for: property, definition: definition, in: context)]
     }
@@ -115,7 +115,7 @@ struct PythonPropertyMacro: PeerMacro {
         let (type, field) = try property.storageSource()
         let writers = writeMethods(
             for: property,
-            type: type,
+            type: type.spelling,
             setterBody: "try self._pSetProperty(newValue, for: \(field))",
         )
 
@@ -131,7 +131,7 @@ struct PythonPropertyMacro: PeerMacro {
         collector.addStoredProperty(
             \(property.owner.name).self, name: \(name), property: \(field),
             documentation: \(documentation),
-            annotation: .init((\(type)).self), isReadOnly: \(readOnly))
+            annotation: \(type.annotation), isReadOnly: \(readOnly))
         """
         return writers + [registration(for: property, definition: definition, in: context)]
     }

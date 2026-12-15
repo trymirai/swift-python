@@ -2,9 +2,20 @@
 //  Created by Anton Spivak
 //
 
+internal import libpythontestsupport
 import Python
 import Synchronization
 import Testing
+
+#if os(macOS) || os(Linux)
+@Test(.timeLimit(.minutes(1)))
+func registrationsDuringDiscoveryAppearOnTheNextPass() async {
+    // Keep the process-wide test registrations out of real Swift provider lookups.
+    await #expect(processExitsWith: .success) {
+        try #require(CPython_CheckExportSnapshot() == 1)
+    }
+}
+#endif
 
 // MARK: - ExportDefaults
 

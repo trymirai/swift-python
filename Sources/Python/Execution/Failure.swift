@@ -35,7 +35,7 @@ public struct Failure: Swift.Error, Sendable, CustomStringConvertible {
     }
 
     /// Throwing this from a Swift export raises the named `Exception` subclass in Python's
-    /// builtins. An unknown name falls back to `RuntimeError`.
+    /// builtins or an already loaded module. Unknown names fall back to `RuntimeError`.
     public init(_ name: ExceptionName, message: String) {
         self.init(kind: .exception(name), message: message)
     }

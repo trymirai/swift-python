@@ -3,6 +3,8 @@
 import ast
 import copy
 
+from ..annotations import AnnotationResolver
+
 BUILTINS = {
     "bool",
     "bytes",
@@ -33,8 +35,12 @@ class Annotations:
             return "object"
 
         text, bindings = value
-        node = ast.parse(text, mode="eval")
-        return ast.unparse(_Annotation(self, bindings).visit(node).body)
+        return _Annotation(self, bindings).resolve(text)
+
+    def member(self, module: str, name: str) -> str:
+        if module == self.module or (module == "builtins" and name not in self.names):
+            return name
+        return self.import_module(module) + "." + name
 
     def import_module(self, module: str, preferred: str | None = None) -> str:
         if module in self._module_aliases:
@@ -78,21 +84,10 @@ class Annotations:
         return imports
 
 
-class _Annotation(ast.NodeTransformer):
+class _Annotation(AnnotationResolver):
     def __init__(self, annotations: Annotations, bindings) -> None:
+        super().__init__(bindings, annotations.member)
         self.annotations = annotations
-        self.bindings = {f"{name}.{member}": (name, member) for name, member in bindings}
-
-    def visit_Attribute(self, node):
-        binding = self.bindings.get(ast.unparse(node))
-        if binding is not None:
-            module, name = binding
-            if module == self.annotations.module:
-                return ast.Name(id=name, ctx=ast.Load())
-            prefix = self.annotations.import_module(module)
-            return ast.parse(prefix + "." + name, mode="eval").body
-
-        return self.generic_visit(node)
 
     def visit_Name(self, node):
         if node.id in BUILTINS and node.id in self.annotations.names:

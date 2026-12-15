@@ -13,7 +13,7 @@ extension Object {
         @_lifetime(borrow attachment)
         func call(
             _ arguments: borrowing Object,
-            in attachment: borrowing PThread.Attachment,
+            in attachment: borrowing Interpreter.Attachment,
         ) throws -> Object
     }
 }
@@ -36,7 +36,7 @@ extension Object {
     @_lifetime(borrow attachment)
     static func makeFunction(
         _ body: any Callable,
-        in attachment: borrowing PThread.Attachment,
+        in attachment: borrowing Interpreter.Attachment,
     ) throws -> Object {
         let context = unsafe Unmanaged.passRetained(Callback(body)).toOpaque()
         let function = unsafe CPython_NewFunction(
@@ -58,7 +58,7 @@ extension Object {
 
         let callback = unsafe Unmanaged<Callback>.fromOpaque(context).takeUnretainedValue()
         do {
-            return unsafe try PThread.withCallbackAttachment { attachment in
+            return unsafe try Interpreter.withCallbackAttachment { attachment in
                 let arguments = unsafe Object.retaining(argumentsPointer, in: attachment)
                 let result = try callback.body.call(arguments, in: attachment)
                 return unsafe result.release()

@@ -154,6 +154,8 @@ class NativeClasses:
 
         if constructor is not None:
             record.members["__signature__"] = _ConstructorSignature(constructor)
+            if hasattr(constructor, "__overloads__"):
+                record.members["__overloads__"] = constructor.__overloads__
         elif getattr(base, "__signature__", None) is not None:
             # A returned-only subclass must not advertise its base's constructor.
             record.members["__signature__"] = None

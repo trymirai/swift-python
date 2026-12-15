@@ -90,8 +90,8 @@ func callbackCannotAwaitItsOwnSession() async throws {
 
 private func reentryModule(
     callbackSession: @escaping @Sendable () throws -> Python::Session,
-) -> Python::Module {
-    let functions: [Python::Module.Function] = [
+) -> Python::ModuleDefinition {
+    let functions: [Python::ModuleDefinition.Function] = [
         contextFunction("implicit") { _ in
             try await callbackSession().get("value", as: Int.self)
         },
@@ -112,7 +112,7 @@ private func reentryModule(
         },
     ]
 
-    return Python::Module("reentry", functions: functions)
+    return Python::ModuleDefinition("reentry", functions: functions)
 }
 
 @Test(.timeLimit(.minutes(1)))
@@ -199,7 +199,7 @@ private func contextFunction(
     operation: @escaping @Sendable (
         Python::Context,
     ) async throws -> any Python::Encodable & Sendable,
-) -> Python::Module.Function {
+) -> Python::ModuleDefinition.Function {
     .init(
         name,
         start: { _, context in
@@ -268,7 +268,7 @@ func sessionCallsRequireAnActiveParentCallback() async throws {
         retained.withLock { $0 = parent }
         return try await target.call(function, as: Int.self, in: parent)
     }
-    let bridge = Python::Module("bridge", functions: [capture])
+    let bridge = Python::ModuleDefinition("bridge", functions: [capture])
     let origin = try await runtime.session(moduleDefinitions: [bridge])
     defer { await origin.close() }
 
@@ -295,9 +295,9 @@ private struct ReentryScope {
     @PythonFunction
     static func read() async throws -> String
 
-    static var module: Python::Module {
+    static var module: Python::ModuleDefinition {
         let reporter = contextFunction("report") { context in context.scope as? String ?? "unset" }
-        return Python::Module(
+        return Python::ModuleDefinition(
             "reentry_scope",
             source: """
             class Probe:
@@ -405,7 +405,7 @@ func anExplicitSessionCallSurvivesAnExpiredInheritedExport() async throws {
         return true
     }
 
-    let bridge = Python::Module("bridge", functions: [capture])
+    let bridge = Python::ModuleDefinition("bridge", functions: [capture])
     let origin = try await runtime.session(moduleDefinitions: [bridge])
     defer {
         gate.finish()

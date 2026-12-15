@@ -6,6 +6,8 @@ import SwiftSyntax
 import SwiftSyntaxBuilder
 import SwiftSyntaxMacros
 
+// MARK: - FunctionExpansion
+
 struct FunctionExpansion {
     let declaration: FunctionDeclSyntax
     let owner: ExportScope.Owner
@@ -14,15 +16,15 @@ struct FunctionExpansion {
         attribute: AttributeSyntax,
         isInstanceMethod: Bool = false,
     ) throws -> String {
-        try validateSignature()
-
         let name = attribute.nameSource(default: declaration.name.text)
         let documentation = attribute.documentationSource
 
-        let returnType = declaration.signature
-            .returnClause
-            .map { $0.type.concreteSpelling(owner: owner.name) } ?? "Swift::Void"
-        let parameters = try expandParameters(hasReceiver: isInstanceMethod)
+        let signature = try FunctionSignature(
+            declaration,
+            owner: owner.name,
+            hasReceiver: isInstanceMethod,
+        )
+        let parameters = signature.parameters
         let metadata = (isInstanceMethod ? [".receiver"] : []) + parameters.map(\.metadataSource)
 
         let isAsynchronous = requiresAwait
@@ -38,7 +40,7 @@ struct FunctionExpansion {
         )
         let body = callBody(
             invoking: invocation,
-            returning: returnType,
+            returning: signature.result.spelling,
             receiverBinding: receiverBinding,
             parameters: parameters,
             isAsynchronous: isAsynchronous,
@@ -48,23 +50,8 @@ struct FunctionExpansion {
         Python::_ExportFunction(
             \(name), documentation: \(documentation),
             parameters: [\(metadata.joined(separator: ", "))],
-            returning: .init((\(returnType)).self), \(body))
+            returning: \(signature.result.annotation), \(body))
         """
-    }
-
-    private func validateSignature() throws {
-        guard declaration.genericParameterClause == nil else {
-            throw MacroExpansionErrorMessage(
-                "Python functions require concrete Swift parameter types.",
-            )
-        }
-
-        let changesReceiver = declaration.modifiers.contains {
-            $0.name.text == "mutating" || $0.name.text == "consuming"
-        }
-        if changesReceiver {
-            throw MacroExpansionErrorMessage("Exported methods must keep their receiver available.")
-        }
     }
 
     private var requiresAwait: Bool {
@@ -76,17 +63,6 @@ struct FunctionExpansion {
         return declaration.signature.effectSpecifiers?.asyncSpecifier != nil
             || isIsolated
             || declaration.attributes.attribute(named: "MainActor") != nil
-    }
-
-    private func expandParameters(hasReceiver: Bool) throws -> [ParameterExpansion] {
-        try declaration.signature.parameterClause.parameters.enumerated().map { index, parameter in
-            try ParameterExpansion(
-                parameter,
-                index: index,
-                owner: owner.name,
-                hasReceiver: hasReceiver,
-            )
-        }
     }
 
     private func invocationSource(

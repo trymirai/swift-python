@@ -381,7 +381,7 @@ private extension Target {
                 .headerSearchPath("src/Modules/expat"),
                 .headerSearchPath("src/Python"),
 
-                // config.c uses these defines to select system-library fallbacks.
+                // CPythonBuiltins.c uses these defines to select system-library fallbacks.
                 .define("SWIFT_PYTHON_BUNDLED_OPENSSL", .when(traits: ["OpenSSL"])),
                 .define("SWIFT_PYTHON_BUNDLED_FFI", .when(traits: ["libffi"])),
                 .define("SWIFT_PYTHON_BUNDLED_MPDECIMAL", .when(traits: ["libmpdec"])),

@@ -63,7 +63,7 @@ private extension Object.Identity {
             }
 
             guard previous == owner else {
-                throw Module.Catalog.failure(
+                throw Failure.binding(
                     "An instance identity cannot be shared by Swift objects.",
                 )
             }
@@ -102,7 +102,7 @@ private extension Object.Identity {
 
         mutating func bind(_ wrapper: WeakReference) throws {
             guard case .constructing = self else {
-                throw Module.Catalog.failure("The Swift instance is already initialized.")
+                throw Failure.binding("The Swift instance is already initialized.")
             }
             self = .bound(wrapper)
         }

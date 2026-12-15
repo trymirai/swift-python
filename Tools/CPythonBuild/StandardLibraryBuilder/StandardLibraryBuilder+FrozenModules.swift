@@ -39,7 +39,8 @@ extension StandardLibraryBuilder {
             with: "#include \"Bootstrap/Python/frozen_modules/",
         )
         try await writer.write(contentsOf: source.utf8)
-        try await writer.write(contentsOf: "\n#include \"embedded_data.h\"\n\n".utf8)
+        try await writer
+            .write(contentsOf: "\n#include \"Embedding/CPythonEmbeddedData.h\"\n\n".utf8)
         return Set(headers)
     }
 

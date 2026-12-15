@@ -19,7 +19,7 @@ func returningFromPythonJoinsAnOutstandingSwiftCallback() async throws {
     let entered = AsyncStream<Void>.makeStream()
     defer { entered.continuation.finish() }
     let cancelled = Mutex(false)
-    let host = Python::Module("host", functions: [
+    let host = Python::ModuleDefinition("host", functions: [
         .init("wait") { _ in
             entered.continuation.yield(())
             defer { cancelled.withLock { $0 = Task.isCancelled } }
@@ -61,7 +61,7 @@ private func asyncContextCallsJoinResourceCleanup(_ outcome: NativeCleanupOutcom
         released.continuation.finish()
     }
 
-    let host = Python::Module(
+    let host = Python::ModuleDefinition(
         "native_cleanup_host",
         functions: [
             .init("finish") { _ in

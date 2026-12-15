@@ -19,6 +19,7 @@ extension PythonMacrosPlugin: CompilerPlugin {
             PythonExportedClassMacro.self,
             PythonImportedClassMacro.self,
 
+            PythonUnionMacro.self,
             PythonFunctionMacro.self,
             PythonInitMacro.self,
             PythonPropertyMacro.self,

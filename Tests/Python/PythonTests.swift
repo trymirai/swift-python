@@ -348,7 +348,7 @@ func withTemporaryDirectory(
 ) async throws {
     try await FileSystem.shared.withTemporaryDirectory(prefix: prefix) { _, path in
         // Foundation can shorten /private/var back to /var. Match native requests with realpath.
-        let canonical = try Python::Environment.resolvedPath(path)
+        let canonical = try Python::Staging.resolvedPath(path)
         try await test(canonical)
     }
 }

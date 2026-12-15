@@ -27,6 +27,25 @@ public macro PythonExportedModule(
     type: "PythonExportedModuleMacro",
 )
 
+/// Links the Swift typealiases in an extension to names defined by the module's Python source.
+@attached(member, names: prefixed(__p_))
+public macro PythonExportedModule() =
+    #externalMacro(module: "PythonMacros", type: "PythonExportedModuleMacro")
+
+/// Represents an enum as the union of its associated values. Cases have no Python wrapper.
+/// Each case must have a single, distinguishable payload. Declare just Encodable
+/// or Decodable when the enum only crosses the boundary in one direction.
+@attached(
+    member,
+    conformances: Encodable,
+    Decodable,
+    names: named(_pCases),
+    named(init(from:in:)),
+    named(encode(to:))
+)
+@attached(extension, conformances: _PUnion, Encodable, Decodable)
+public macro PythonUnion() = #externalMacro(module: "PythonMacros", type: "PythonUnionMacro")
+
 /// Exports a Swift class. The nearest exported Swift ancestor supplies its Python base.
 @attached(member, names: prefixed(__p_), named(__p_identity))
 @attached(memberAttribute)
@@ -74,6 +93,8 @@ public macro PythonImportedClass(
 /// The bridge supplies an exported function's leading `_ context: Context` argument.
 /// Python callers can pass other unlabeled parameters by position or by name.
 /// Labeled parameters are keyword-only and use the Swift argument label.
+/// A generic export can accept one required `TypeForm<T>` and return `T`.
+/// The caller supplies the Python type expression at the call site.
 ///
 /// Static functions on exported classes become Python static methods.
 /// Python checks special methods such as `__len__` and `__call__` when used.

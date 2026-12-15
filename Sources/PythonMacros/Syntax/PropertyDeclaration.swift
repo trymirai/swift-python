@@ -90,7 +90,7 @@ struct PropertyDeclaration {
         return type.trimmedDescription
     }
 
-    func storageSource() throws -> (type: String, field: String) {
+    func storageSource() throws -> (type: TypeExpansion, field: String) {
         guard
             let type = uninitializedVariableType,
             !variable.modifiers.contains(where: { $0.detail?.detail.text == "set" })
@@ -104,10 +104,10 @@ struct PropertyDeclaration {
             )
         }
 
-        let typeSource = type.concreteSpelling(owner: owner.name)
+        let typeSource = TypeExpansion(type, owner: owner.name)
         let suffix = String(reflecting: "." + swiftSpelling)
         let key = "Swift::String(reflecting: \(owner.name).self) + \(suffix)"
-        let field = "Python::Object.Property<(\(typeSource))>(\(key))"
+        let field = "Python::Object.Property<(\(typeSource.spelling))>(\(key))"
 
         return (typeSource, field)
     }
@@ -123,7 +123,7 @@ struct PropertyDeclaration {
             return "nil"
         }
 
-        return ".init((\(type.concreteSpelling(owner: owner.name))).self)"
+        return TypeExpansion(type, owner: owner.name).annotation
     }
 
     private var uninitializedVariableType: TypeSyntax? {

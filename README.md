@@ -105,6 +105,7 @@ returned coroutine or future before decoding it.
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | An independent Swift value             | Decoding a `String` or `[Int]` gives Swift its own data. `Python::Value` handles mixed lists and string-keyed dictionaries.                                       |
 | The same Python object on a later call | A `Python::Reference` retains the object in its owning session. Reset or close invalidates the reference.                                                         |
+| A specific kind of Python object       | `Python::Callable`, `Python::Module`, `Python::Iterator`, and `Python::AsyncIterator` check the object before retaining it.                                       |
 | A reference that allows collection     | A `Python::WeakReference` resolves to `nil` after collection. Creating one for a built-in `list` raises `TypeError`.                                              |
 | Access to Python storage               | An `Object` stays in the synchronous closure. `utf8()` borrows a string's UTF-8 view. `withSpan(as:)` borrows a contiguous buffer with a matching element format. |
 
@@ -199,8 +200,12 @@ Both immutable `bytes` and a strided view such as `memoryview(pixels)[::2]` rais
 `BufferError` when passed to `invert`. Use `Span<UInt8>` for contiguous read-only
 data. Call back into Python after the borrow ends.
 
+Implement `Python::Bytes.withBytes(_:)` to return a Swift buffer as Python `bytes`.
+
 Swift argument labels become keyword-only parameters. Python can call
 `scale(_ value: Int, by factor: Int)` as `scale(3, by=2)`.
+The bridge selects `@PythonFunction` and `@PythonInit` overloads by argument names
+and types. Ambiguous calls raise `TypeError`.
 
 Python can `await` an `async` Swift export. If the export takes a `Context`, the bridge
 supplies it so Swift can call back into Python. To raise a Python `ValueError`, throw
@@ -216,8 +221,39 @@ For example, `@PythonFunction("__len__")` lets Python call `len(obj)`.
 Use `@PythonProperty(access: .readOnly)` to hide a setter from Python.
 `Python::Managed` retains the Python wrapper across calls.
 
-Generate type hints with `try await Python::Stubs([ImageTools.self]).write(to: directory)`.
-The generator replaces the contents of that directory with `.pyi` files.
+### Type hints
+
+A string-backed `CaseIterable` enum exposes its raw values as `Literal` choices.
+Each `@PythonUnion` case takes one value of a distinct type. For example,
+`case gray(Int)` and `case hex(String)` become `int | str`.
+
+`Python::TypeForm<T>` lets the caller choose the result type. Here
+`records.parse("42", int)` returns `42` and `records.parse("42", float)` returns `42.0`.
+
+```swift
+@PythonExportedModule("records", source: "type Field = str")
+enum Records {}
+
+@PythonExportedModule
+extension Records {
+    typealias Field = String
+
+    @PythonFunction
+    static func parse<T>(_ field: Field, _ output: Python::TypeForm<T>) throws -> T {
+        try output { constructor in
+            try constructor(field).decode(as: T.self)
+        }
+    }
+}
+```
+
+`try await Python::Stubs([Records.self]).write(to: directory)` replaces the directory's
+contents with `.pyi` files. The stubs list each overload. The matching Swift `typealias`
+preserves `Field` in `records.pyi`.
+
+```python
+def parse[T](field: Field, output: typing.TypeForm[T]) -> T: ...
+```
 
 ## Interactive sessions
 

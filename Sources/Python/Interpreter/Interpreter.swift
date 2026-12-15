@@ -6,138 +6,93 @@ internal import libcpython
 
 // MARK: - Interpreter
 
-// A session's interpreter and the operations that require its attached thread state.
+// Owns a detached thread state. Create and release it on its interpreter executor.
+@safe
 struct Interpreter: ~Copyable {
-    let pThread: PThread
+    private let pointer: UnsafeMutablePointer<PyThreadState>
 
-    private let packagePaths: [String]
+    private let isMain: Bool
+
+    let storage: Storage
+    let packagePaths: [String]
+
+    // All interpreters share the first initialization result, including failure.
+    private static let runtime = Swift::Result { try initializeRuntime() }
 
     init(
-        session: Session,
-        execution: Control,
-        importPaths: [String],
-        packages: [Runtime.Path],
-        scheduleRelease: @escaping @Sendable () -> Void,
+        isMain: Bool = false,
+        packagePaths: [String] = [],
+        scheduleRelease: @escaping @Sendable () -> Void = {},
     ) throws {
-        let pThread = try PThread(
-            session: session,
-            scheduleRelease: scheduleRelease,
-        )
+        try Self.runtime.get()
 
-        let packagePaths = try pThread.withAttached(execution: execution) { attachment in
-            try Object.check(
-                CPython_WatchOperationContexts(),
-                "Unable to track Python operation contexts.",
-            )
+        let pointer = unsafe try Self.newThreadState(isMain: isMain)
 
-            try Object.installImporter(in: attachment)
-
-            let packagePaths = try Self.installPackages(packages, in: attachment)
-            try Self.configureExecution(
-                importPaths: Self.searchPaths(importPaths, packages: packagePaths),
-                packagePaths: packagePaths,
-                history: session.history,
-                in: attachment,
-            )
-
-            try Self.cacheArrayType(in: attachment)
-            try Self.installExports(session.modules, in: attachment)
-            return packagePaths
+        unsafe CPython_AttachThreadState(pointer)
+        do {
+            self.storage = try View.makeStorage(schedule: scheduleRelease)
+        } catch {
+            CPython_EndThreadState()
+            throw error
         }
+        CPython_DetachThreadState()
 
-        self.pThread = consume pThread
+        unsafe self.pointer = pointer
+        self.isMain = isMain
         self.packagePaths = packagePaths
     }
 
-    borrowing func updateImports(
-        paths: [String],
-        invalidatingModules modules: [String],
-        execution: Interpreter.Control,
-    ) throws {
-        try pThread.withAttached(execution: execution) { attachment in
-            let module = try Object.import(module: "_swift_python_runtime.imports", in: attachment)
-            let searchPaths = Self.searchPaths(paths, packages: packagePaths)
-            _ = try module(methodNamed: "update_imports")(searchPaths, modules)
-        }
-    }
-}
-
-private extension Interpreter {
-    static func searchPaths(_ imports: [String], packages: [String]) -> [String] {
-        // Package roots appear once, after every explicit import root.
-        let packagePaths = Set(packages)
-        var paths = imports.filter { !packagePaths.contains($0) }
-        paths.append(contentsOf: packages)
-        return paths
-    }
-
-    static func installPackages(
-        _ packages: [Runtime.Path],
-        in attachment: borrowing PThread.Attachment,
-    ) throws -> [String] {
-        let paths = packages.map(\.string)
-        guard !paths.isEmpty else {
-            return []
+    deinit {
+        if isMain {
+            closeEventLoop()
         }
 
-        let module = try Object.import(module: "_swift_python_runtime.packages", in: attachment)
-        _ = try module(methodNamed: "install")(paths)
-        return paths
+        unsafe CPython_AttachThreadState(pointer)
+        storage.close()
+        CPython_EndThreadState()
     }
 
-    static func configureExecution(
-        importPaths: [String],
-        packagePaths: [String],
-        history: Session.History.Store?,
-        in attachment: borrowing PThread.Attachment,
-    ) throws {
-        let module = try executionModule(in: attachment)
-        let configure = try module(methodNamed: "configure")
-
-        let imports = try Object(encoding: importPaths, in: attachment)
-        let packages = try Object(encoding: packagePaths, in: attachment)
-        let limit = try Object(encoding: history?.configuration.outputs.limit, in: attachment)
-
-        let reader: Object = if let history {
-            try Object.makeFunction(history, in: attachment)
-        } else {
-            try Object(encoding: Value.none, in: attachment)
+    private borrowing func closeEventLoop() {
+        // The main interpreter survives session close, so its atexit handlers won't run yet.
+        try? withAttached { attachment in
+            let module = try Object.import(
+                module: "_swift_python_runtime.async_support",
+                in: attachment,
+            )
+            _ = try module(methodNamed: "close_loop")()
         }
-
-        _ = unsafe try configure.callInterruptibly(
-            [imports.pointer, packages.pointer, limit.pointer, reader.pointer],
-        )
     }
 
-    static func cacheArrayType(in attachment: borrowing PThread.Attachment) throws {
-        let module = try Object.import(module: "array", in: attachment)
-        let type = try module.value(forAttribute: "array")
-        let storage = attachment.storage
-        storage.arrayType = unsafe try storage.references.retain(type.pointer)
+    borrowing func withThreadState<Result: ~Copyable>(_ body: () throws -> Result) rethrows
+        -> Result
+    {
+        precondition(unsafe PyThreadState_GetUnchecked() == nil)
+        unsafe CPython_AttachThreadState(pointer)
+        defer { CPython_DetachThreadState() }
+        return try body()
     }
 
-    static func installExports(
-        _ modules: [Module],
-        in attachment: borrowing PThread.Attachment,
-    ) throws {
-        guard !modules.isEmpty else {
-            return
+    private static func initializeRuntime() throws {
+        let status = unsafe CPython_InitializeRuntime()
+        if unsafe PyStatus_Exception(status) != 0 {
+            throw unsafe failure(status, default: "Unable to initialize Python.")
         }
+    }
 
-        let storage = attachment.storage
-        let plan = try Module.Plan(modules)
-        let registry = ClassRegistry(plan: plan)
-        storage.classRegistry = registry
+    @unsafe
+    private static func newThreadState(isMain: Bool) throws -> UnsafeMutablePointer<PyThreadState> {
+        var pointer: UnsafeMutablePointer<PyThreadState>?
+        let status = unsafe CPython_NewThreadState(&pointer, isMain)
+        guard unsafe PyStatus_Exception(status) == 0, let pointer = unsafe pointer else {
+            throw unsafe failure(status, default: "Unable to create a Python interpreter.")
+        }
+        return unsafe pointer
+    }
 
-        let exports = try Object.import(module: "_swift_python_runtime.exports", in: attachment)
-        let marker = try exports.value(forAttribute: "_DEFAULT")
-        storage.defaultArgumentMarker = unsafe UInt(bitPattern: marker.pointer)
-
-        let install = try exports(methodNamed: "install")
-        let invoke = try Object.makeFunction(ExportDispatcher(plan.functions), in: attachment)
-        let metadata = try Object(encoding: plan.metadata, in: attachment)
-
-        _ = try install(metadata, invoke)
-        registry.finishInstallation()
+    private static func failure(_ status: borrowing PyStatus, default fallback: String) -> Failure {
+        guard let message = unsafe status.err_msg else {
+            return Failure(fallback)
+        }
+        return Failure(unsafe String(cString: message))
     }
 }

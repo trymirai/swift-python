@@ -17,5 +17,8 @@ AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
 InsertBraces: true
 IndentPPDirectives: None
-SortIncludes: CaseSensitive
+# Python.h selects platform features before any system header.
+SortIncludes: Never
 SeparateDefinitionBlocks: Always
+MacroBlockBegin: "^Py_BEGIN_ALLOW_THREADS$"
+MacroBlockEnd: "^Py_END_ALLOW_THREADS$"

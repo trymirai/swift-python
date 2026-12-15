@@ -19,10 +19,9 @@ extension Stubs {
 
         deinit { executor.finish() }
 
-        func render(_ modules: [Module]) throws -> [String: String] {
+        func render(_ schema: [ExportSchema]) throws -> [String: String] {
             try Task.checkCancellation()
-            let plan = try Module.Plan(modules)
-            let interpreter = try PThread()
+            let interpreter = try Interpreter()
 
             return try interpreter.withAttached { attachment in
                 try Object.installImporter(in: attachment)
@@ -32,7 +31,7 @@ extension Stubs {
                 )
                 let generate = try module(methodNamed: "generate")
 
-                let metadata = try Object(encoding: plan.metadata, in: attachment)
+                let metadata = try Object(encoding: schema, in: attachment)
                 return try generate(metadata).decode(as: [String: String].self)
             }
         }

@@ -5,7 +5,7 @@
 internal import libcpython
 
 extension Object {
-    static func installImporter(in attachment: borrowing PThread.Attachment) throws {
+    static func installImporter(in attachment: borrowing Interpreter.Attachment) throws {
         try check(CPython_InstallEmbeddedImporter(), "Unable to install the embedded importer.")
     }
 

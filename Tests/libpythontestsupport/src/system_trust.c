@@ -5,8 +5,8 @@
 #endif
 
 #if defined(__APPLE__) && TARGET_OS_OSX
-#include "../../../Sources/libcpython/Compatibility/tls/system_trust.h"
-#include <Security/Security.h>
+#include "../../../Sources/libcpython/Compatibility/Network/CPythonCertificates.h"
+#include "../../../Sources/libcpython/Compatibility/Network/CPythonSystemTrust.h"
 #include <stdbool.h>
 
 static bool
@@ -15,7 +15,8 @@ rejects_wrong_hostname(X509_STORE_CTX *context, X509_STORE *store, X509 *certifi
     // Even after Security trusts the root, OpenSSL must enforce the caller's hostname.
     X509_STORE_CTX_cleanup(context);
     return X509_STORE_CTX_init(context, store, certificate, NULL) == 1 &&
-           X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(context), "invalid.test", 0) == 1 &&
+           X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(context), "invalid.test", 0) ==
+               1 &&
            CPython_VerifySystemTrust(context, NULL) == 0 &&
            X509_STORE_CTX_get_error(context) == X509_V_ERR_HOSTNAME_MISMATCH;
 }

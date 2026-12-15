@@ -5,6 +5,7 @@ from ..exports.functions import (
     identifier,
     is_static_method,
     parameter_groups,
+    type_parameters,
     validate_property_name,
 )
 from .annotations import Annotations
@@ -22,7 +23,22 @@ def render_function(
     returns=None,
 ) -> list[str]:
     exported = Function(*record)
-    name = identifier(name or exported.name)
+    if exported.overloads:
+        overload = annotations.import_module("typing", preferred="_typing") + ".overload"
+        lines = []
+        for variant in exported.overloads:
+            lines += render_function(
+                variant,
+                annotations,
+                name=name,
+                doc=doc,
+                decorators=(*decorators, overload),
+                receiver=receiver,
+                returns=returns,
+            )
+        return lines
+
+    name = identifier(name or exported.name) + type_parameters(exported)
     parameters = exported.parameters[1:] if exported.has_receiver else exported.parameters
 
     def resolve(parameter):
@@ -58,7 +74,11 @@ def render_function(
         arguments = _overload_parameters(parameters, count, receiver)
         if lines:
             lines.append("")
-        lines += render(arguments, (*decorators, overload), doc if count == 0 else None)
+        lines += render(
+            arguments,
+            decorators if overload in decorators else (*decorators, overload),
+            doc if count == 0 else None,
+        )
     return lines
 
 

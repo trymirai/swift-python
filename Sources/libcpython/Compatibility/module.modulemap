@@ -1,5 +1,6 @@
 module libcpython {
     header "Python.h"
+    umbrella header "SwiftPython/SwiftPython.h"
     header "embedded.h"
     header "interpreter.h"
     header "thread.h"

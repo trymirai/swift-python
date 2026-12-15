@@ -1,16 +1,18 @@
 --- a/SocketModule.c
 +++ b/SocketModule.c
-@@ -1 +1,9 @@
+@@ -1 +1,11 @@
 +#ifdef __APPLE__
 +// Import inet_aton before CPython's weak pragma so Clang modules see the declaration.
 +#define __APPLE_USE_RFC_3542 1
 +#include "pyconfig.h"
 +#include <arpa/inet.h>
 +#endif
-+#include "interpreter.h"
++#include "Python.h"
++#include "SwiftPython/CPythonScope.h"
++#include "SwiftPython/CPythonSocket.h"
 +
  /* Socket module */
-@@ -831,6 +839,10 @@
+@@ -831,6 +841,10 @@
  static int
  internal_setblocking(PySocketSockObject *s, int block)
  {
@@ -21,7 +23,7 @@
      int result = -1;
  #ifdef MS_WINDOWS
      u_long arg;
-@@ -896,6 +908,10 @@
+@@ -896,6 +910,10 @@
      /* must be called with a thread state */
      _Py_AssertHoldsTstate();
  
@@ -32,7 +34,7 @@
      /* Error condition is for output only */
      assert(!(connect && !writing));
  
-@@ -1015,7 +1031,7 @@
+@@ -1015,7 +1033,7 @@
      while (1) {
          /* For connect(), poll even for blocking socket. The connection
             runs asynchronously. */
@@ -41,7 +43,7 @@
              if (has_timeout) {
                  PyTime_t interval;
  
-@@ -1040,6 +1056,12 @@
+@@ -1040,6 +1058,12 @@
                  res = internal_select(s, writing, timeout, connect);
              }
  
@@ -54,7 +56,7 @@
              if (res == -1) {
                  if (err)
                      *err = GET_SOCK_ERROR;
-@@ -1102,7 +1124,7 @@
+@@ -1102,7 +1126,7 @@
              /* retry sock_func() */
          }
  
@@ -63,7 +65,7 @@
              && (CHECK_ERRNO(EWOULDBLOCK) || CHECK_ERRNO(EAGAIN))) {
              /* False positive: sock_func() failed with EWOULDBLOCK or EAGAIN.
  
-@@ -1166,7 +1188,7 @@
+@@ -1166,7 +1190,7 @@
  #endif
      {
          s->sock_timeout = _Py_atomic_load_int64_relaxed(&state->defaulttimeout);
@@ -72,7 +74,7 @@
              if (internal_setblocking(s, 0) == -1) {
                  return -1;
              }
-@@ -3773,8 +3795,9 @@
+@@ -3773,8 +3797,9 @@
          wait_connect = (s->sock_timeout != 0 && IS_SELECTABLE(s));
      }
      else {
@@ -86,15 +88,17 @@
      if (!wait_connect) {
 --- a/SSLModule.c
 +++ b/SSLModule.c
-@@ -1,3 +1,20 @@
-+#include "interpreter.h"
+@@ -1,3 +1,22 @@
++#include "Python.h"
++#include "SwiftPython/CPythonScope.h"
++#include "SwiftPython/CPythonSocket.h"
 +
 +#if !__has_include(<openssl/ssl.h>)
 +#error "OpenSSL headers are required. Enable the OpenSSL trait or supply headers for the target."
 +#else
 +// Use the system trust store for the upstream _ssl module on Apple platforms.
 +#ifdef __APPLE__
-+#include "tls/system_trust.h"
++#include "Network/CPythonSystemTrust.h"
 +#define SSL_CTX_set_default_verify_paths CPython_SetDefaultVerifyPaths
 +#endif
 +
@@ -107,7 +111,7 @@
  /* SSL socket module
  
     SSL support based on patches by Brian E Gallew and Laszlo Kovacs.
-@@ -809,7 +826,7 @@
+@@ -809,7 +828,7 @@
      }
      if (sock != NULL) {
          /* just in case the blocking state of the socket has been changed */
@@ -116,7 +120,7 @@
          BIO_set_nbio(SSL_get_rbio(obj->ssl), nonblocking);
          BIO_set_nbio(SSL_get_wbio(obj->ssl), nonblocking);
      }
-@@ -994,7 +1011,7 @@
+@@ -994,7 +1013,7 @@
      /* If the socket is in non-blocking mode or timeout mode, set the BIO
       * to non-blocking mode (blocking is the default)
       */
@@ -125,7 +129,7 @@
          BIO_set_nbio(SSL_get_rbio(self->ssl), 1);
          BIO_set_nbio(SSL_get_wbio(self->ssl), 1);
      }
-@@ -1094,6 +1111,9 @@
+@@ -1094,6 +1113,9 @@
              sockstate = SOCKET_OPERATION_OK;
          }
  
@@ -135,7 +139,7 @@
          if (sockstate == SOCKET_HAS_TIMED_OUT) {
              PyErr_SetString(PyExc_TimeoutError,
                              ERRSTR("The handshake operation timed out"));
-@@ -2512,7 +2532,7 @@
+@@ -2512,7 +2534,7 @@
      /* Nothing to do unless we're in timeout mode (not non-blocking) */
      if ((s == NULL) || (timeout == 0))
          return SOCKET_IS_NONBLOCKING;
@@ -144,7 +148,7 @@
          if (s->sock_timeout > 0)
              return SOCKET_HAS_TIMED_OUT;
          else
-@@ -2522,6 +2542,17 @@
+@@ -2522,6 +2544,17 @@
      /* Guard against closed socket */
      if (s->sock_fd == INVALID_SOCKET)
          return SOCKET_HAS_BEEN_CLOSED;
@@ -162,7 +166,7 @@
  
      /* Prefer poll, if available, since you can poll() any fd
       * which can't be done with select(). */
-@@ -2654,6 +2685,9 @@
+@@ -2654,6 +2687,9 @@
      }
  
      sockstate = PySSL_select(sock, 1, timeout);
@@ -172,7 +176,7 @@
      switch (sockstate) {
          case SOCKET_HAS_TIMED_OUT:
              PyErr_SetString(PyExc_TimeoutError,
-@@ -2701,6 +2735,9 @@
+@@ -2701,6 +2737,9 @@
                  break;
          }
  
@@ -182,7 +186,7 @@
          if (sockstate == SOCKET_HAS_TIMED_OUT) {
              PyErr_SetString(PyExc_TimeoutError,
                              "The sendfile operation timed out");
-@@ -2786,6 +2823,9 @@
+@@ -2786,6 +2825,9 @@
      }
  
      sockstate = PySSL_select(sock, 1, timeout);
@@ -192,7 +196,7 @@
      if (sockstate == SOCKET_HAS_TIMED_OUT) {
          PyErr_SetString(PyExc_TimeoutError,
                          "The write operation timed out");
-@@ -2827,6 +2867,9 @@
+@@ -2827,6 +2869,9 @@
              sockstate = SOCKET_OPERATION_OK;
          }
  
@@ -202,7 +206,7 @@
          if (sockstate == SOCKET_HAS_TIMED_OUT) {
              PyErr_SetString(PyExc_TimeoutError,
                              "The write operation timed out");
-@@ -2989,6 +3032,9 @@
+@@ -2989,6 +3034,9 @@
          else
              sockstate = SOCKET_OPERATION_OK;
  
@@ -212,7 +216,7 @@
          if (sockstate == SOCKET_HAS_TIMED_OUT) {
              PyErr_SetString(PyExc_TimeoutError,
                              "The read operation timed out");
-@@ -3106,6 +3152,9 @@
+@@ -3106,6 +3154,9 @@
          else
              break;
  
@@ -222,7 +226,7 @@
          if (sockstate == SOCKET_HAS_TIMED_OUT) {
              if (err.ssl == SSL_ERROR_WANT_READ)
                  PyErr_SetString(PyExc_TimeoutError,
-@@ -7517,3 +7566,9 @@
+@@ -7517,3 +7568,9 @@
      _PyOpenSSL_SetupMemFunctions();
      return PyModuleDef_Init(&_sslmodule_def);
  }

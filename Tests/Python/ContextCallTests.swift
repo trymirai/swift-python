@@ -441,18 +441,18 @@ private final class CancellationHost: Sendable {
         cancelled.withLock { $0 }
     }
 
-    var module: Python::Module {
-        let signal = Python::Module.Function("entered", synchronous: { [self] _ in
+    var module: Python::ModuleDefinition {
+        let signal = Python::ModuleDefinition.Function("entered", synchronous: { [self] _ in
             entered.continuation.yield(())
             return .none
         })
 
-        let wait = Python::Module.Function("wait") { [self] _ in
+        let wait = Python::ModuleDefinition.Function("wait") { [self] _ in
             try await waitForCancellation()
             return .none
         }
 
-        return Python::Module("wait_host", functions: [signal, wait])
+        return Python::ModuleDefinition("wait_host", functions: [signal, wait])
     }
 
     private func waitForCancellation() async throws {
@@ -496,13 +496,15 @@ struct ExecutionPause: Sendable {
     let entered: Signal = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     private let release: Signal = AsyncStream.makeStream()
 
-    func module(named name: String = "host", function: String = "wait") -> Python::Module {
-        let wait = Python::Module.Function(function) { _ in
+    func module(named name: String = "host", function: String = "wait") -> Python
+        ::ModuleDefinition
+    {
+        let wait = Python::ModuleDefinition.Function(function) { _ in
             await suspend()
             try Task.checkCancellation()
             return .none
         }
-        return Python::Module(name, functions: [wait])
+        return Python::ModuleDefinition(name, functions: [wait])
     }
 
     func suspend() async {

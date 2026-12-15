@@ -103,7 +103,7 @@ extension Object {
 
 extension Object {
     @_lifetime(borrow attachment)
-    init(bytes: Span<UInt8>, in attachment: borrowing PThread.Attachment) throws {
+    init(bytes: Span<UInt8>, in attachment: borrowing Interpreter.Attachment) throws {
         self = unsafe try Self.take(Self.copyBytes(bytes), in: attachment)
     }
 

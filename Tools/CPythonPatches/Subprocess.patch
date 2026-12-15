@@ -3,7 +3,7 @@
 @@ -1,4 +1,7 @@
  #include "Python.h"
 +#ifdef __linux__
-+#  include "interpreter.h"
++#  include "SwiftPython/CPythonIO.h"
 +#endif
  #include "pycore_fileutils.h"     // fileutils definitions
  #include "pycore_runtime.h"       // _PyRuntime
@@ -30,8 +30,8 @@
 +++ b/PosixModule.c
 @@ -1,3 +1,6 @@
 +#include "Modules/posixmodule-compat.h"
-+#include "interpreter.h"
-+
++#include "Python.h"
++#include "SwiftPython/CPythonSubprocess.h"
  /* POSIX module implementation */
 
  /* This file is also used for Windows NT/MS-Win.  In that case the
@@ -70,7 +70,7 @@
  #endif
 
  #include "Python.h"
-+#include "interpreter.h"
++#include "SwiftPython/CPythonSubprocess.h"
  #include "pycore_fileutils.h"     // _Py_set_inheritable_async_safe()
  #include "pycore_interp.h"        // _PyInterpreterState_GetFinalizing()
  #include "pycore_pystate.h"       // _PyInterpreterState_GET()

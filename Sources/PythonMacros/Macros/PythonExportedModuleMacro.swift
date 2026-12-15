@@ -21,6 +21,13 @@ extension PythonExportedModuleMacro: MemberMacro {
     ) throws -> [DeclSyntax] {
         try ExportScope(context).validate()
 
+        if let declaration = declaration.as(ExtensionDeclSyntax.self) {
+            guard attribute.argument() == nil else {
+                throw MacroExpansionErrorMessage("Declare the module name on the original type.")
+            }
+            return try aliases(in: declaration, context: context)
+        }
+
         guard let type = declaration.exportTypeDeclaration else {
             throw MacroExpansionErrorMessage(
                 "PythonExportedModule requires an enum, struct, actor or class.",
@@ -73,6 +80,37 @@ extension PythonExportedModuleMacro: MemberMacro {
 }
 
 private extension PythonExportedModuleMacro {
+    static func aliases(
+        in declaration: ExtensionDeclSyntax,
+        context: some MacroExpansionContext,
+    ) throws -> [DeclSyntax] {
+        let host = declaration.extendedType.trimmedDescription
+        let owner = declaration.extendedType.identifierPath
+        let aliases = try declaration.memberBlock.members.compactMap { member -> String? in
+            guard let alias = member.decl.as(TypeAliasDeclSyntax.self) else {
+                return nil
+            }
+            guard alias.genericParameterClause == nil else {
+                throw MacroExpansionErrorMessage("An exported typealias must be concrete.")
+            }
+            let name = alias.name.identifier?.name ?? alias.name.text
+            let path = "\(owner).\(name)"
+            return """
+            collector.addAlias(
+                on: \(host).self, name: \(String(reflecting: name)),
+                path: \(String(reflecting: path)), type: \(host).\(alias.name.trimmedDescription).self)
+            """
+        }
+        guard !aliases.isEmpty else {
+            return []
+        }
+        return [ExportRegistration(
+            name: "aliases",
+            definition: aliases.joined(separator: "\n"),
+            in: context,
+        ).declaration]
+    }
+
     static func construction(for declaration: some DeclGroupSyntax) -> String? {
         let isFinalClass = declaration.is(ClassDeclSyntax.self)
             && declaration.modifiers.contains { $0.name.text == "final" }
@@ -124,7 +162,7 @@ private extension PythonExportedModuleMacro {
         else {
             return nil
         }
-        return type.trimmedDescription.hasPrefix("borrowing ") ? "context" : "copy context"
+        return type.ownership == .borrowing ? "context" : "copy context"
     }
 
     static func requiresInitialValue(_ member: MemberBlockItemSyntax) -> Bool {

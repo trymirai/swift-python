@@ -57,12 +57,12 @@ func exportedValueConversions() async throws {
 
 @Test(.timeLimit(.minutes(1)))
 func literalCallbackDefaults() async throws {
-    let parameters: [Python::Module.Function.Parameter] = [
+    let parameters: [Python::ModuleDefinition.Function.Parameter] = [
         .init("required"),
         .init("value", default: Python::Value.none),
         .init("suffix", default: .string("default")),
     ]
-    let module = Python::Module(
+    let module = Python::ModuleDefinition(
         "host",
         functions: [
             .init("sync", parameters: parameters, synchronous: { .list($0) }),
@@ -131,7 +131,7 @@ private enum CallbackInterruption: CaseIterable {
 
     func makeWaitFunction(
         _ wait: @escaping @Sendable () async throws -> Python::Value,
-    ) -> Python::Module.Function {
+    ) -> Python::ModuleDefinition.Function {
         guard self == .cancelBeforeSubmission else {
             return .init("wait") { _ in try await wait() }
         }
@@ -141,7 +141,7 @@ private enum CallbackInterruption: CaseIterable {
                 unsafe withUnsafeCurrentTask { task in
                     unsafe task?.cancel()
                 }
-                return Python::Module.Function.makeOperation(wait)
+                return Python::ModuleDefinition.Function.makeOperation(wait)
             },
         )
     }
@@ -163,7 +163,7 @@ private func interruptedEvaluationJoinsSwiftCallbacks(
         try Task.checkCancellation()
         return .none
     }
-    let host = Python::Module("host", functions: [function])
+    let host = Python::ModuleDefinition("host", functions: [function])
     let runtime = try await Python::Runtime()
     let session = try await runtime.session(moduleDefinitions: [host])
     defer { await session.close() }
@@ -215,9 +215,9 @@ func cancellationBeforeSwiftBodyExpiresThePreparedContext() async throws {
     """, scope: 42)
 }
 
-private func makeQueuedCallbackHost(workers: Int) -> Python::Module {
+private func makeQueuedCallbackHost(workers: Int) -> Python::ModuleDefinition {
     let prepared = Mutex<Python::Context?>(nil)
-    let queued = Python::Module.Function("queued", start: { _, context in
+    let queued = Python::ModuleDefinition.Function("queued", start: { _, context in
         let saved = copy context
         prepared.withLock { $0 = saved }
         return {
@@ -225,16 +225,16 @@ private func makeQueuedCallbackHost(workers: Int) -> Python::Module {
             return Python::Value.none
         }
     })
-    let active = Python::Module.Function("active", synchronous: { _ in
+    let active = Python::ModuleDefinition.Function("active", synchronous: { _ in
         let context = try #require(prepared.withLock { $0 })
         return .bool(context.scope != nil)
     })
 
     let functions = workerFunctions(count: workers) + [queued, active]
-    return Python::Module("host", functions: functions)
+    return Python::ModuleDefinition("host", functions: functions)
 }
 
-private func workerFunctions(count: Int) -> [Python::Module.Function] {
+private func workerFunctions(count: Int) -> [Python::ModuleDefinition.Function] {
     let started = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
 
@@ -272,7 +272,7 @@ func cancellingOnePythonAwaitCancelsOnlyItsSwiftCallback() async throws {
         cancelled.continuation.finish()
     }
 
-    let host = Python::Module(
+    let host = Python::ModuleDefinition(
         "host",
         functions: [
             .init("wait") { _ in
@@ -320,7 +320,7 @@ func cancellingOnePythonAwaitCancelsOnlyItsSwiftCallback() async throws {
 
 @Test(.timeLimit(.minutes(1)))
 func swiftCallbacksRunDuringInstallationEnqueueAndImportUpdates() async throws {
-    let host = Python::Module(
+    let host = Python::ModuleDefinition(
         "host",
         source: """
         import asyncio

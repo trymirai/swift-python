@@ -17,23 +17,22 @@ struct ParameterExpansion {
         index: Int,
         owner: String,
         hasReceiver: Bool,
+        type: TypeExpansion,
     ) throws {
         let isMutableSpan = try Self.requiresMutableSpan(parameter)
         self.index = index
 
-        let type = "(\(parameter.type.concreteSpelling(owner: owner))).self"
         let defaultValueSource = parameter
             .defaultValue
             .map { ", default: { \($0.value.concreteSpelling(owner: owner)) }" } ?? ""
         let parameterIndex = index + (hasReceiver ? 1 : 0)
-        bindingArguments = "\(type), parameter: \(parameterIndex)\(defaultValueSource)"
+        bindingArguments = "\(type.metatype), parameter: \(parameterIndex)\(defaultValueSource)"
 
         let isUnlabeled = parameter.firstName.text == "_"
         let name = Self.pythonName(of: parameter, index: index)
 
-        // Select the annotation overload while the declared parameter type is still concrete.
         metadataSource = """
-        .init(\(String(reflecting: name)), as: .init(\(type)),
+        .init(\(String(reflecting: name)), as: \(type.annotation),
               hasDefaultValue: \(parameter.defaultValue != nil), isUnlabeled: \(isUnlabeled))
         """
 
@@ -70,12 +69,12 @@ struct ParameterExpansion {
     }
 
     private static func requiresMutableSpan(_ parameter: FunctionParameterSyntax) throws -> Bool {
-        let spelling = parameter.type.trimmedDescription
-        let isMutableSpan = spelling.hasPrefix("inout ") && spelling.contains("MutableSpan<")
+        let ownership = parameter.type.ownership
+        let isMutableSpan = ownership == .inout && parameter.type.withoutOwnership.nominalName == "MutableSpan"
         guard
             parameter.ellipsis == nil,
-            !spelling.hasPrefix("consuming "),
-            !spelling.hasPrefix("inout ") || isMutableSpan
+            ownership != .consuming,
+            ownership != .inout || isMutableSpan
         else {
             throw MacroExpansionErrorMessage(
                 "Python parameters do not support variadics, consuming or general inout arguments.",

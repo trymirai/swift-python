@@ -9,10 +9,10 @@ from types import ModuleType
 
 from ..async_support import call_export
 
-# Field order follows Module.Metadata.Function on the Swift side.
+# Field order follows ExportSchema.Function on the Swift side.
 Function = namedtuple(
     "Function",
-    "name documentation returns asynchronous parameters native index has_receiver",
+    "name documentation returns asynchronous parameters native index has_receiver overloads generic shared",
 )
 
 
@@ -35,6 +35,11 @@ def module_parts(name: str) -> list[str]:
     return [identifier(part) for part in name.split(".")]
 
 
+def type_parameters(function: Function) -> str:
+    # The exported type parameter is always the entire return type.
+    return f"[{identifier(function.returns[0])}]" if function.generic else ""
+
+
 def is_reserved_member(name: str) -> bool:
     return name.startswith("__") or name in ("_swift_peer", "_swift_fields")
 
@@ -54,19 +59,21 @@ _RESERVED_METHODS = {
     "__module__",
     "__qualname__",
     "__signature__",
+    "__overloads__",
     "__slots__",
     "__weakref__",
 }
 
 
 def is_static_method(record) -> bool:
-    name, _, _, _, _, _, _, has_receiver = record
+    function = Function(*record)
+    name = function.name
 
     # Leave protocol checks to Python unless the bridge owns the method.
     special = len(name) > 4 and name.endswith("__")
     if is_reserved_member(name) and (not special or name in _RESERVED_METHODS):
         raise ValueError(f"Reserved native method name {name!r}")
-    return not has_receiver
+    return not function.has_receiver
 
 
 def validate_property_name(name: str) -> None:
@@ -105,11 +112,12 @@ def _annotation(
 
 
 def annotation_expression(text, names, imports, reserved, *, local_module=None) -> str:
+    replacements = {}
     for module, name in names:
         identifier(name)
         root = module_parts(module)[0]
         if module == local_module:
-            text = text.replace(f"{module}.{name}", name)
+            replacements[module, name] = name
             continue
 
         # Keep the imports separate from the names exported by the host.
@@ -117,9 +125,14 @@ def annotation_expression(text, names, imports, reserved, *, local_module=None) 
         alias = f"__swift_import_{len(imports)}" if needs_alias else None
         alias = imports.setdefault(module, alias)
         if alias:
-            text = text.replace(f"{module}.{name}", f"{alias}.{name}")
+            replacements[module, name] = f"{alias}.{name}"
 
-    return text
+    if not replacements:
+        return text
+
+    from ..annotations import AnnotationResolver
+
+    return AnnotationResolver(replacements, lambda m, n: replacements[m, n]).resolve(text)
 
 
 def _bind_parameters(function: Function, imports: dict) -> tuple[str, list, list[Parameter]]:
@@ -187,8 +200,9 @@ def _function_source(
         call = f"__swift_invoke('call', {function.index}, ({arguments}))"
 
     return_clause = f" -> {returns}" if returns else ""
+    generic = type_parameters(function)
     definition = (
-        f"{prefix}def {function.name}({declarations}){return_clause}:\n"
+        f"{prefix}def {function.name}{generic}({declarations}){return_clause}:\n"
         f"    {function.documentation!r}\n    return {call}\n"
     )
     return f"{import_source(imports)}\n\n{definition}" if imports else definition
@@ -204,10 +218,15 @@ class FunctionFactory:
     def create(self, record, module: ModuleType):
         function = Function(*record)
         name = identifier(function.name)
+        if function.overloads:
+            return self._overloaded(function, module)
         imports = {}
 
         declarations, defaults, visible = _bind_parameters(function, imports)
-        annotation, expression = _annotation(function.returns, imports, name)
+        if function.generic:
+            annotation = expression = identifier(function.returns[0])
+        else:
+            annotation, expression = _annotation(function.returns, imports, name)
         source = _function_source(function, declarations, expression, imports)
         if imports:
             self.imports.setdefault(module.__name__, set()).update(imports)
@@ -229,3 +248,70 @@ class FunctionFactory:
             __validate_parameters__=False,
         )
         return result
+
+    def _overloaded(self, function, module):
+        records = tuple(Function(*record) for record in function.overloads)
+        variants = tuple(self.create(record, module) for record in records)
+        name = function.name
+
+        if function.shared:
+            dispatch = self.create(_common_signature(function, records), module)
+        else:
+            signatures = tuple(v.__signature__ for v in variants)
+
+            def bind(args, kwargs):
+                for record, signature in zip(records, signatures, strict=True):
+                    try:
+                        bound = signature.bind(*args, **kwargs)
+                    except TypeError:
+                        yield None
+                    else:
+                        yield tuple(bound.arguments.get(p[0], _DEFAULT) for p in record.parameters)
+
+            if function.asynchronous:
+
+                async def dispatch(*args, **kwargs):
+                    return await self._call_async(function.index, tuple(bind(args, kwargs)))
+            else:
+
+                def dispatch(*args, **kwargs):
+                    return self._invoke("call", function.index, tuple(bind(args, kwargs)))
+
+            dispatch.__name__ = dispatch.__qualname__ = name
+            dispatch.__module__ = module.__name__
+            parameters = (
+                [Parameter("self", Parameter.POSITIONAL_OR_KEYWORD)]
+                if function.has_receiver
+                else []
+            )
+            dispatch.__signature__ = Signature(
+                [
+                    *parameters,
+                    Parameter("args", Parameter.VAR_POSITIONAL),
+                    Parameter("kwargs", Parameter.VAR_KEYWORD),
+                ]
+            )
+
+        dispatch.__overloads__ = variants
+        dispatch.__doc__ = "\n".join(
+            f"{name}{variant.__signature__}" + (f"\n{variant.__doc__}" if variant.__doc__ else "")
+            for variant in variants
+        )
+        return dispatch
+
+
+def _common_signature(function, records):
+    def union(annotations):
+        if any(not annotation for annotation in annotations):
+            return None
+        texts = dict.fromkeys(annotation[0] for annotation in annotations)
+        imports = [pair for _, imports in annotations for pair in imports]
+        return " | ".join(texts), imports
+
+    parameters = []
+    for group in zip(*(record.parameters for record in records), strict=True):
+        name, _, _, _, keyword = group[0]
+        annotation = union([p[1] for p in group])
+        parameters.append((name, annotation, any(p[2] for p in group), None, keyword))
+    returns = union([record.returns for record in records])
+    return function._replace(parameters=parameters, returns=returns, overloads=())

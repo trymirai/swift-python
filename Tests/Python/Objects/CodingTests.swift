@@ -310,6 +310,34 @@ func aSnapshotAndALiveReferenceSurviveDifferentLifetimes() async throws {
 }
 
 @Test
+func referenceUsesTheScopeOfTheCurrentCall() async throws {
+    let session = try await Python::Runtime().session()
+    defer { await session.close() }
+
+    let constructor = try await session.enqueue(scope: "1") { python in
+        try python.import(module: "builtins")
+            .value(forAttribute: "int")
+            .decode(as: Python::Reference.self)
+    }
+    let number = try await session.enqueue(scope: "42") { _ in
+        try constructor { type, python in
+            let source = try #require(python.scope as? String)
+            return try type(source).decode(as: Int.self)
+        }
+    }
+    #expect(number == 42)
+
+    try await session.reset()
+    try await expectPythonFailure(.exception(.referenceError)) {
+        try await session.enqueue { _ in
+            try constructor { _, _ in
+                _ = Issue.record("An expired reference ran its closure")
+            }
+        }
+    }
+}
+
+@Test
 func pythonReferencesAreInterpreterBound() async throws {
     let runtime = try await Python::Runtime()
     let session = try await runtime.session()
@@ -373,7 +401,7 @@ func pythonReferencesAreInterpreterBound() async throws {
 @Test(.timeLimit(.minutes(1)))
 func asynchronousContextOperationsUseSeparateQueueTurns() async throws {
     let starts = Mutex(0)
-    let initialize = Python::Module.Function("initialize", synchronous: { _ in
+    let initialize = Python::ModuleDefinition.Function("initialize", synchronous: { _ in
         starts.withLock { $0 += 1 }
         return .none
     })
@@ -448,15 +476,15 @@ func typedExportedFunctions() async throws {
     """)
 }
 
-private func makeTypedModule() -> Python::Module {
-    Python::Module("typed", functions: [
+private func makeTypedModule() -> Python::ModuleDefinition {
+    Python::ModuleDefinition("typed", functions: [
         makeNextFunction(),
         makePointFunction(),
         makeInjectedFunction(),
     ])
 }
 
-private func makeNextFunction() -> Python::Module.Function {
+private func makeNextFunction() -> Python::ModuleDefinition.Function {
     let defaults = Mutex(0)
 
     @Sendable
@@ -467,7 +495,7 @@ private func makeNextFunction() -> Python::Module.Function {
         }
     }
 
-    return Python::Module.Function(
+    return Python::ModuleDefinition.Function(
         "next",
         parameters: [.init("value", as: Int.self, hasDefaultValue: true)],
         call: { arguments, _, encoder in
@@ -481,13 +509,13 @@ private func makeNextFunction() -> Python::Module.Function {
     )
 }
 
-private func makePointFunction() -> Python::Module.Function {
+private func makePointFunction() -> Python::ModuleDefinition.Function {
     .init(
         "point",
         parameters: [.init("value", as: CodingPoint.self)],
         start: { arguments, _ in
             let value = try arguments.get(0, as: CodingPoint.self)
-            return Python::Module.Function.makeOperation {
+            return Python::ModuleDefinition.Function.makeOperation {
                 await Task.yield()
                 return CodingPoint(x: value.x + 1, labels: value.labels)
             }
@@ -495,7 +523,7 @@ private func makePointFunction() -> Python::Module.Function {
     )
 }
 
-private func makeInjectedFunction() -> Python::Module.Function {
+private func makeInjectedFunction() -> Python::ModuleDefinition.Function {
     .init(
         "injected",
         parameters: [

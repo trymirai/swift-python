@@ -29,10 +29,11 @@ public struct Stubs: Sendable {
             throw Failure("The stubs directory cannot be the filesystem root.")
         }
 
-        let definitions = try Module.Catalog.resolve(modules)
+        let definitions = try ModuleDefinition.Catalog.resolve(modules)
         try Task.checkCancellation()
 
-        let sources = try await Renderer().render(definitions)
+        let schema = try ExportPlan.schema(for: definitions)
+        let sources = try await Renderer().render(schema)
         try Task.checkCancellation()
 
         try await Self.publish(sources, to: destination)
@@ -50,7 +51,7 @@ public struct Stubs: Sendable {
             template: parent.appending(".swift-python-stubs-XXXXXXXX"),
         )
         // After a successful swap the staging path holds the previous directory.
-        defer { await Environment.discard(staged) }
+        defer { await Staging.discard(staged) }
 
         try await write(sources, to: staged)
         try Task.checkCancellation()
