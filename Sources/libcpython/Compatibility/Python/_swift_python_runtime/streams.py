@@ -1,4 +1,4 @@
-"""Capture Python streams in memory or append them to host files."""
+"""Route Python streams to memory or host descriptors."""
 
 import contextlib
 import io
@@ -7,6 +7,9 @@ from _swift_python import has_operation_access
 
 # Borrow host-opened descriptors through the original io.open even if user code replaces it.
 _open = io.open
+_descriptors = None
+_stdin = None
+_interruption_descriptor = None
 
 
 class _MemoryOutput(io.RawIOBase):
@@ -32,10 +35,13 @@ class _DiscardedOutput(io.RawIOBase):
 
 
 class _Output(io.TextIOWrapper):
-    def __init__(self, descriptor: int | None, control, stream: str, *, collect: bool) -> None:
+    def __init__(
+        self, descriptor: int | None, control, stream: str, *, collect: bool, buffered: bool = True
+    ) -> None:
         self.memory = None
         if descriptor is not None:
-            raw = _open(descriptor, "ab", buffering=0, closefd=False)
+            # Borrow the descriptor at its current offset. The host chooses the append flag.
+            raw = _open(descriptor, "wb", buffering=0, closefd=False)
         elif collect:
             raw = self.memory = _MemoryOutput()
         else:
@@ -43,7 +49,7 @@ class _Output(io.TextIOWrapper):
 
         try:
             super().__init__(
-                io.BufferedWriter(raw),
+                io.BufferedWriter(raw) if buffered else raw,
                 encoding="utf-8",
                 errors="backslashreplace",
                 newline="\n",
@@ -117,6 +123,9 @@ class _Stream(io.TextIOBase):
 
         return self._attached_target().fileno()
 
+    def isatty(self) -> bool:
+        return has_operation_access() and self.target is not None and self.target.isatty()
+
     @property
     def buffer(self) -> io.BufferedIOBase:
         if not has_operation_access():
@@ -129,11 +138,31 @@ _stdout = _Stream(sys.stdout)
 _stderr = _Stream(sys.stderr)
 
 
+class _SessionInput(io.FileIO):
+    # FileIO's optimized read and readall bypass readinto and can block past cancellation.
+    read = io.RawIOBase.read
+    readall = io.RawIOBase.readall
+
+    def readinto(self, buffer):
+        from os import get_blocking
+        from select import POLLIN, poll
+
+        if buffer and get_blocking(self.fileno()):
+            interrupt = _interruption_descriptor()
+            waiter = poll()
+            waiter.register(self.fileno(), POLLIN)
+            waiter.register(interrupt, POLLIN)
+            if any(fd == interrupt for fd, _ in waiter.poll()):
+                raise KeyboardInterrupt
+        return super().readinto(buffer)
+
+
 def _input_stream(descriptor: int | None) -> io.TextIOBase:
     if descriptor is None:
         return io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
 
-    return _open(descriptor, "r", encoding="utf-8", closefd=False)
+    raw = _SessionInput(descriptor, "r", closefd=False)
+    return io.TextIOWrapper(io.BufferedReader(raw), encoding="utf-8")
 
 
 class _Input:
@@ -165,20 +194,33 @@ class _Input:
         self.close()
 
 
-def install() -> None:
+def install(io: dict[str, int] | None, interruption_descriptor) -> None:
+    global _descriptors, _stdin, _interruption_descriptor
+    _descriptors = io
+    _interruption_descriptor = interruption_descriptor
+
+    if io is not None:
+        # Direct accesses from Swift (enqueue) run outside capture and have no final flush.
+        for name, stream in (("stdout", _stdout), ("stderr", _stderr)):
+            stream.target = _Output(io.get(name), None, name, collect=False, buffered=False)
+        if "stdin" in io:
+            _stdin = _Input(_input_stream(io["stdin"]))
+
     sys.stdout = sys.__stdout__ = _stdout
     sys.stderr = sys.__stderr__ = _stderr
-    sys.stdin = sys.__stdin__ = _input_stream(None)
+    sys.stdin = sys.__stdin__ = _stdin if _stdin is not None else _input_stream(None)
 
 
 @contextlib.contextmanager
-def capture(control, configuration: dict[str, int], *, collect: bool = True):
+def capture(control, io: dict[str, int] | None = None, *, collect: bool = True):
     callback = control if control("capture") else None
+    descriptors = _descriptors if io is None else io
 
     with contextlib.ExitStack() as stack:
 
         def output(name):
-            stream = _Output(configuration.get(name), callback, name, collect=collect)
+            descriptor = descriptors.get(name) if descriptors is not None else None
+            stream = _Output(descriptor, callback, name, collect=collect and descriptors is None)
             return stack.enter_context(stream)
 
         def bind(owner, attribute, value):
@@ -187,7 +229,12 @@ def capture(control, configuration: dict[str, int], *, collect: bool = True):
             stack.callback(setattr, owner, attribute, previous)
 
         stdout, stderr = output("stdout"), output("stderr")
-        stdin = _Input(stack.enter_context(_input_stream(configuration.get("stdin"))))
+        # A text read can buffer more than one line. Keep that buffer across operations.
+        if io is None and _stdin is not None:
+            stdin = _stdin
+        else:
+            descriptor = io.get("stdin") if io is not None else None
+            stdin = _Input(stack.enter_context(_input_stream(descriptor)))
 
         for name, stream in (("stdin", stdin), ("stdout", _stdout), ("stderr", _stderr)):
             bind(sys, name, stream)

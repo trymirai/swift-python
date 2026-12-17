@@ -534,6 +534,8 @@ func nativeCallbackRejectsReferencesFromAnExpiredGeneration() async throws {
 func nativeCallbackStreamsCloseEvenWhenItsContextIsRetained() async throws {
     try await withTemporaryDirectory { directory in
         let output = directory.appending("stdout.txt")
+        let writer = try openTestOutput(at: output)
+        defer { try? writer.close() }
         let capture = RetainedCallback()
         let session = try await callbackSession()
         defer { await session.close() }
@@ -551,7 +553,7 @@ func nativeCallbackStreamsCloseEvenWhenItsContextIsRetained() async throws {
             await spin(Writer())
             """,
             scope: capture,
-            redirecting: [.stdout: output],
+            io: .init(stdout: writer),
         )
         let retained = try #require(capture.state.withLock { $0 })
         #expect(retained.context.scope == nil)

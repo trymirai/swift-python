@@ -3,7 +3,7 @@
 //
 
 /// The text captured in memory during one execution.
-/// Streams redirected to files have empty strings here.
+/// With explicit standard IO both strings are empty.
 public struct Output: Sendable {
     public let stdout: String
     public let stderr: String

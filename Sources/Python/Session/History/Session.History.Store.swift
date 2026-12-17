@@ -28,7 +28,7 @@ extension Session.History {
         func save(_ source: String, number: Int, destination: Runtime.Path?) async throws {
             let input = try await Input(source, destination: destination)
 
-            // The source becomes visible in In only after the redirected file is written.
+            // The source becomes visible in In only after the history file is written.
             let expired = state.withLock { state in
                 state.insert(input, number: number, limit: configuration.inputs.limit)
             }
@@ -143,7 +143,7 @@ private extension Session.History.Store {
         mutating func insert(_ input: Input, number: Int, limit: Int) -> FilePath? {
             inputs[number] = input
 
-            // Remove a redirected file only when the last entry using its path expires.
+            // Remove a history file only when the last entry using its path expires.
             guard
                 let expired = appendNumber(number, limit: limit),
                 let file = inputs.removeValue(forKey: expired)?.filePath,

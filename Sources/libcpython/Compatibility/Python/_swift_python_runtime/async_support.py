@@ -166,7 +166,7 @@ async def _cancel_and_wait(tasks, operation):
 
 
 def run_imported(request, control, await_result):
-    with capture(control, {}, collect=False):
+    with capture(control, collect=False):
         run(_call_imported(request, await_result), control)
 
 

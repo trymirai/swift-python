@@ -21,6 +21,7 @@ public actor Session {
     private let directory: Runtime.Path?
     private var importPaths: [Runtime.Path]
     private var environment: Environment?
+    private var io: StandardIO.Descriptors?
 
     /// The current persistent or temporary package environment, when one exists.
     public var paths: Runtime.Paths.Environment? {
@@ -37,10 +38,12 @@ public actor Session {
         modules: [ModuleDefinition],
         startup: Startup,
         history: History.Store?,
+        io: StandardIO.Descriptors?,
         environment: sending Environment,
     ) {
         self.interpreter = interpreter
         self.history = history
+        self.io = io
         self.startup = startup
         self.modules = modules
 
@@ -55,8 +58,9 @@ public actor Session {
         }
 
         let owner = generation
-        Task {
+        Task { [io] in
             await owner?.close()
+            withExtendedLifetime(io) {}
             await cleanup()
         }
     }
@@ -142,6 +146,7 @@ public actor Session {
 
     private func finishClose() async {
         await closeInterpreter()
+        io = nil
         history?.close()
 
         await environment?.close()
@@ -157,7 +162,7 @@ extension Session {
         scope: any Sendable? = nil,
         evaluating evaluation: Evaluation? = nil,
         matching references: Reference.Store? = nil,
-        redirectingStartup redirects: [Stream: Runtime.Path] = [:],
+        startupIO: StandardIO.Descriptors? = nil,
         _ operation: @Sendable (borrowing Interpreter, Session.Operation) throws -> Result,
     ) async throws -> Result {
         let generation = try generation(for: references)
@@ -176,7 +181,7 @@ extension Session {
             output: evaluation?.output,
         )
         return try await execution.run(on: generation, owner: operations, evaluating: evaluation) {
-            try await startIfNeeded(generation, redirecting: redirects, execution: execution)
+            try await startIfNeeded(generation, startupIO: startupIO, execution: execution)
             return try await generation.withInterpreter(matching: references) { interpreter in
                 try operation(interpreter, execution)
             }
@@ -197,7 +202,7 @@ extension Session {
 
     private func startIfNeeded(
         _ generation: Interpreter.Generation,
-        redirecting redirects: [Stream: Runtime.Path],
+        startupIO: StandardIO.Descriptors?,
         execution: Session.Operation,
     ) async throws {
         guard self.generation == nil else {
@@ -209,11 +214,12 @@ extension Session {
             isMain: interpreter == .main,
             packagePaths: packagePaths,
             interruption: execution.interruption,
-        ) { [importPaths] interpreter in
+        ) { [importPaths, io] interpreter in
             try self.bootstrap(
                 interpreter,
                 importPaths: importPaths,
-                redirecting: redirects,
+                io: io,
+                startupIO: startupIO,
                 execution: execution,
             )
         }

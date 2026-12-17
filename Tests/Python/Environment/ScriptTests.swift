@@ -79,11 +79,13 @@ func plainSessionAndScriptDoNotCreatePackageDirectories() async throws {
         let script = root.appending("script.py")
         try await "print('completed')\n".write(toFileAt: script)
         let stdout = root.appending("stdout.log")
+        let writer = try openTestOutput(at: stdout)
+        defer { try? writer.close() }
         let streamed = Mutex("")
 
         let execution = try await runtime.run(
             script: script.string,
-            redirecting: [.stdout: stdout],
+            io: .init(stdout: writer),
         ) { stream, text in
             if stream == .stdout {
                 streamed.withLock { $0 += text }

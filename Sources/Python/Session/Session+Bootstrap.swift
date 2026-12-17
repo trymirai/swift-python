@@ -9,20 +9,22 @@ extension Session {
     nonisolated func bootstrap(
         _ interpreter: borrowing Interpreter,
         importPaths: [Runtime.Path],
-        redirecting redirects: [Stream: Runtime.Path],
+        io: Session.StandardIO.Descriptors?,
+        startupIO: Session.StandardIO.Descriptors?,
         execution: Operation,
     ) throws -> Output {
         interpreter.storage.references.bind(to: self)
         try interpreter.configure(
             importPaths: searchPaths(importPaths),
             history: history,
+            io: io,
             modules: modules,
             execution: execution,
         )
         return try interpreter.initialize(
             startup,
             importPaths: importPaths,
-            redirecting: redirects,
+            io: startupIO,
             execution: execution,
         )
     }
@@ -32,6 +34,7 @@ extension Interpreter {
     fileprivate borrowing func configure(
         importPaths: [String],
         history: Session.History.Store?,
+        io: Session.StandardIO.Descriptors?,
         modules: [ModuleDefinition],
         execution: Session.Operation,
     ) throws {
@@ -46,6 +49,7 @@ extension Interpreter {
                 importPaths: Self.searchPaths(importPaths, packages: packagePaths),
                 packagePaths: packagePaths,
                 history: history,
+                io: io,
                 in: attachment,
             )
             try Self.cacheArrayType(in: attachment)
@@ -92,6 +96,7 @@ private extension Interpreter {
         importPaths: [String],
         packagePaths: [String],
         history: Session.History.Store?,
+        io: Session.StandardIO.Descriptors?,
         in attachment: borrowing Interpreter.Attachment,
     ) throws {
         let module = try executionModule(in: attachment)
@@ -100,6 +105,8 @@ private extension Interpreter {
         let imports = try Object(encoding: importPaths, in: attachment)
         let packages = try Object(encoding: packagePaths, in: attachment)
         let limit = try Object(encoding: history?.configuration.outputs.limit, in: attachment)
+        let streams = try Object(encoding: io?.numbers, in: attachment)
+        let interrupt = try Object.makeFunction(InterruptionDescriptor(), in: attachment)
 
         let reader: Object = if let history {
             try Object.makeFunction(history, in: attachment)
@@ -108,8 +115,29 @@ private extension Interpreter {
         }
 
         _ = unsafe try configure.callInterruptibly(
-            [imports.pointer, packages.pointer, limit.pointer, reader.pointer],
+            [
+                imports.pointer,
+                packages.pointer,
+                limit.pointer,
+                reader.pointer,
+                streams.pointer,
+                interrupt.pointer,
+            ],
         )
+    }
+
+    // A buffered stdin can outlive many operations. Resolve the wakeup pipe at read time.
+    struct InterruptionDescriptor: Object.Callable {
+        @_lifetime(borrow attachment)
+        func call(
+            _: borrowing Object,
+            in attachment: borrowing Interpreter.Attachment,
+        ) throws -> Object {
+            guard let execution = Scope.current?.execution else {
+                throw Failure.closed
+            }
+            return try Object(encoding: execution.interruptionDescriptor(), in: attachment)
+        }
     }
 
     static func cacheArrayType(in attachment: borrowing Interpreter.Attachment) throws {

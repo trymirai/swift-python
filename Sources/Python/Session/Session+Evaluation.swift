@@ -2,30 +2,26 @@
 //  Created by Anton Spivak
 //
 
-public import SystemPackage
-
 public extension Session {
     /// Evaluates an interactive block with top-level await.
     ///
     /// Blocks and package operations share a queue. Interrupted blocks wait for Swift callbacks
     /// to finish before returning. Cancel the calling task to interrupt the execution.
     ///
-    /// Standard output and error redirections append to absolute paths for this block.
-    /// A source redirection saves recorded input to a new file. Implicit startup captures
-    /// its own output.
+    /// Pass `io` to replace the session's streams for this block. Implicit startup
+    /// still uses the session defaults. The output callback receives text in either case.
     ///
-    /// Set `recordingHistory` to false to exclude a block from `In`, `Out`, and numbering.
-    /// An explicit reservation supplies the history number and requires `recordingHistory`.
-    /// It is consumed before queue admission, including when that wait is cancelled.
+    /// Sessions with history record each block by default. Pass `history: nil` to skip
+    /// `In`, `Out`, and numbering for this block. A path or reservation requires history.
+    /// Submitting the block consumes its reservation even if the queue wait is cancelled.
     ///
     /// The scope is available to Swift exports during the block.
     nonisolated func evaluate(
         _ source: String,
         scope: any Sendable? = nil,
         filename: String? = nil,
-        recordingHistory: Bool = true,
-        reservation: Reservation? = nil,
-        redirecting redirects: [Stream: FilePath] = [:],
+        history: History.Entry? = .init(),
+        io: StandardIO? = nil,
         in context: Context? = nil,
         _ output: (@Sendable (Output.Stream, String) -> Void)? = nil,
     ) async throws -> Execution {
@@ -34,9 +30,8 @@ public extension Session {
             in: context,
             scope: scope,
             filename: filename,
-            recordingHistory: recordingHistory,
-            reservation: reservation,
-            redirecting: redirects,
+            history: history,
+            io: io,
             output: output,
         )
     }
@@ -48,9 +43,8 @@ public extension Session {
         _ source: String,
         scope: any Sendable? = nil,
         filename: String? = nil,
-        recordingHistory: Bool = true,
-        reservation: Reservation? = nil,
-        redirecting redirects: [Stream: FilePath] = [:],
+        history: History.Entry? = .init(),
+        io: StandardIO? = nil,
         in context: Context? = nil,
         committing: @escaping @Sendable (Commit) async throws -> Void,
         output: (@Sendable (Output.Stream, String) -> Void)? = nil,
@@ -60,29 +54,29 @@ public extension Session {
             in: context,
             scope: scope,
             filename: filename,
-            recordingHistory: recordingHistory,
-            reservation: reservation,
-            redirecting: redirects,
+            history: history,
+            io: io,
             output: output,
             committing: committing,
         )
     }
 
-    /// Runs startup once per interpreter generation. Redirections apply only to startup.
+    /// Runs startup once per interpreter generation. An explicit `io` applies only to startup.
     nonisolated func initialize(
         scope: any Sendable? = nil,
-        redirecting redirects: [Stream: FilePath] = [:],
+        io: StandardIO? = nil,
         in context: Context? = nil,
     ) async throws {
         try await withExecution(in: context) { session, interruption in
-            let redirects = try redirects.mapValues(Runtime.Path.init)
             guard session.startupOutput == nil else {
                 return
             }
+            let io = try io.map(StandardIO.Descriptors.init)
+            defer { withExtendedLifetime(io) {} }
             try await session.withInterpreter(
                 interruption: interruption,
                 scope: scope,
-                redirectingStartup: redirects,
+                startupIO: io,
             ) { _, _ in }
         }
     }
@@ -94,17 +88,15 @@ extension Session {
         in context: Context? = nil,
         scope: any Sendable?,
         filename: String?,
-        recordingHistory: Bool = true,
-        reservation: Reservation? = nil,
-        redirecting redirects: [Stream: FilePath],
+        history: History.Entry? = nil,
+        io: StandardIO? = nil,
         output: Output.Handler?,
         committing: (@Sendable (Commit) async throws -> Void)? = nil,
     ) async throws -> Execution {
         let historyRequest = try History.Request(
             source: source,
-            enabled: recordingHistory,
-            reservation: reservation,
-            history: history,
+            entry: history,
+            store: self.history,
         )
 
         return try await withOperation(in: context) { session in
@@ -113,14 +105,16 @@ extension Session {
             return try await session.execute(
                 onInterruption: { Self.interruptedExecution($0, number: number) },
                 { interruption in
-                    let redirects = try redirects.mapValues(Runtime.Path.init)
-                    try await historyRequest?.record(redirecting: redirects, number: &number)
+                    // Keep the copies through Python execution and all outstanding callbacks.
+                    let io = try io.map(StandardIO.Descriptors.init)
+                    defer { withExtendedLifetime(io) {} }
+                    try await historyRequest?.record(number: &number)
 
                     let request = Interpreter.EvaluationRequest(
                         source: source,
                         number: number,
                         filename: filename,
-                        redirects: redirects,
+                        io: io,
                     )
                     let evaluation = Evaluation(
                         number: number,

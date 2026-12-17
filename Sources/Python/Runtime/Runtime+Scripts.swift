@@ -3,7 +3,7 @@
 //
 
 internal import _NIOFileSystem
-public import SystemPackage
+internal import SystemPackage
 
 // MARK: Runtime + Scripts
 
@@ -19,7 +19,7 @@ public extension Runtime {
         environmentDirectory: String? = nil,
         importPaths: [String] = [],
         modules: [any ModuleHost.Type] = [],
-        redirecting redirects: [Session.Stream: FilePath] = [:],
+        io: Session.StandardIO? = nil,
         _ output: (@Sendable (Output.Stream, String) -> Void)? = nil,
     ) async throws -> Execution {
         let file = try Path(path).file
@@ -33,6 +33,7 @@ public extension Runtime {
             environmentDirectory: environmentDirectory,
             importPaths: importPaths,
             moduleDefinitions: definitions,
+            io: io,
             requirements: requirements,
         )
         defer { await session.close() }
@@ -41,7 +42,6 @@ public extension Runtime {
             .script(source, arguments: arguments),
             scope: scope,
             filename: path,
-            redirecting: redirects,
             output: output,
         )
     }

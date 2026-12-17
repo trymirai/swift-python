@@ -13,7 +13,6 @@ public struct Context: Sendable {
 
     let invocation: Invocation?
     private(set) weak var execution: Session.Operation?
-    private(set) weak var streams: Session.Stream.Descriptors?
 
     init(storage: Interpreter.Storage) {
         references = storage.references
@@ -21,7 +20,6 @@ public struct Context: Sendable {
         let scope = Interpreter.Scope.current
         invocation = scope?.invocation
         execution = scope?.execution
-        streams = scope?.streams
     }
 
     init() throws {

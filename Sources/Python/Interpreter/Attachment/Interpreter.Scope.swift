@@ -17,7 +17,6 @@ extension Interpreter {
         var invocation: Context.Invocation?
         private var callbackExecutor: Interpreter.CallbackExecutor?
 
-        var streams: Session.Stream.Descriptors?
         private var constructedWrappers: [Reference] = []
 
         // A nested Swift callback releases only the wrappers it constructed.
@@ -41,14 +40,11 @@ extension Interpreter {
         private init(
             storage: Interpreter.Storage,
             execution: Session.Operation?,
-            streams: Session.Stream.Descriptors?,
             task: UnsafeCurrentTask?,
         ) {
             self.storage = storage
             self.execution = execution
             unsafe self.task = task
-
-            self.streams = streams
         }
 
         static var current: Scope? {
@@ -95,7 +91,6 @@ extension Interpreter {
         static func run<Result: ~Copyable>(
             storage: Interpreter.Storage,
             execution: Session.Operation?,
-            streams: Session.Stream.Descriptors? = nil,
             _ body: (Scope) throws -> Result,
         ) rethrows -> Result {
             // withUnsafeCurrentTask requires a copyable return value.
@@ -104,7 +99,6 @@ extension Interpreter {
                 let scope = unsafe Scope(
                     storage: storage,
                     execution: execution,
-                    streams: streams,
                     task: task,
                 )
                 result = try scope.withInstalledScope(body)

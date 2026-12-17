@@ -258,8 +258,7 @@ def parse[T](field: Field, output: typing.TypeForm[T]) -> T: ...
 ## Interactive sessions
 
 `evaluate` accepts top-level `await` and displays the last expression in a cell.
-Read `output.stdout` and `output.stderr` on the result, stream them as they arrive,
-or pass absolute file paths in `redirecting:`.
+Read `output.stdout` and `output.stderr` on the result or stream text as it arrives.
 
 ```swift
 let notebook = try await runtime.session(history: .init(outputs: .last(20)))
@@ -276,7 +275,9 @@ await asyncio.sleep(0, result=42)
 // 42
 ```
 
-The next cell can read the source as `In[1]` and `42` as `Out[1]`.
+The next cell can read the source as `In[1]` and `42` as `Out[1]`. Pass `history: nil` to run
+a cell without recording it or `history: .init(path: file)` to save its source in a new file.
+
 On a Python exception, `Python::Failure` carries its class name, traceback, and captured
 output. Here `row` stays in the session after `int(row)` fails.
 
@@ -295,6 +296,23 @@ do {
 Cancelling a queued evaluation throws `CancellationError`. An interrupted evaluation
 that already started returns `end == .stopped` with its captured output. Cancelling a
 pending `session.call` throws `CancellationError`.
+
+### Standard streams
+
+Pass `io` to `runtime.session` or `runtime.run` to use a terminal, files, or pipes.
+
+```swift
+let terminal = try await runtime.session(
+    io: .init(stdin: .standardInput, stdout: .standardOutput, stderr: .standardError)
+)
+defer { await terminal.close() }
+
+_ = try await terminal.evaluate("print('Hello', input('Name? '))")
+```
+
+`initialize` and `evaluate` can override all three streams for one call. SwiftPython
+duplicates the descriptors and leaves yours open. With `io`, missing input reads EOF,
+missing outputs discard writes, and captured output stays empty.
 
 ## Scripts and packages
 

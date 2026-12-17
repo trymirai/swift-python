@@ -19,15 +19,12 @@ extension Context {
         }
 
         return try execution.withAccess {
-            let streams = self.streams
-            defer { withExtendedLifetime(streams) {} }
-            return try withAttached(execution: execution, streams: streams, body)
+            try withAttached(execution: execution, body)
         }
     }
 
     private func withAttached<Result: ~Copyable>(
         execution: Session.Operation,
-        streams: Session.Stream.Descriptors?,
         _ body: (borrowing Context) throws -> Result,
     ) throws -> Result {
         try Task.checkCancellation()
@@ -38,7 +35,6 @@ extension Context {
             return try Interpreter.Scope.run(
                 storage: storage,
                 execution: execution,
-                streams: streams,
             ) { scope in
                 scope.invocation = invocation
 

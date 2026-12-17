@@ -353,6 +353,15 @@ func withTemporaryDirectory(
     }
 }
 
+func openTestOutput(at path: FilePath) throws -> FileDescriptor {
+    try .open(
+        path,
+        .writeOnly,
+        options: [.append, .create, .closeOnExec],
+        permissions: .ownerReadWrite,
+    )
+}
+
 func readText(at path: FilePath) async throws -> String {
     try await String(contentsOf: path, maximumSizeAllowed: .unlimited)
 }
@@ -373,16 +382,14 @@ extension Python::Session {
     nonisolated func requireFailure(
         evaluating source: String,
         filename: String? = nil,
-        reservation: Reservation? = nil,
-        redirecting redirects: [Stream: FilePath] = [:],
+        history: History.Entry? = .init(),
         sourceLocation: SourceLocation = #_sourceLocation,
     ) async throws -> Python::Failure {
         try await #require(throws: Python::Failure.self, sourceLocation: sourceLocation) {
             try await evaluate(
                 source,
                 filename: filename,
-                reservation: reservation,
-                redirecting: redirects,
+                history: history,
             )
         }
     }

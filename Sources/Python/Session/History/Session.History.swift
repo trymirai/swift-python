@@ -3,6 +3,7 @@
 //
 
 import Synchronization
+public import SystemPackage
 
 // MARK: - Session.Reservation
 
@@ -50,7 +51,6 @@ public extension Session {
 public extension Session {
     /// Input sources and Python results retained by an interactive session.
     struct History: Sendable {
-        /// A redirected source file is removed when its last history entry expires.
         public let inputs: Retention
         public let outputs: Retention
 
@@ -60,6 +60,25 @@ public extension Session {
         ) {
             self.inputs = inputs
             self.outputs = outputs
+        }
+    }
+}
+
+// MARK: - Session.History.Entry
+
+public extension Session.History {
+    /// Where to record one interactive input and which history number to use.
+    struct Entry: Sendable {
+        /// Omit to assign a number when the block reaches the front of the queue.
+        public let reservation: Session.Reservation?
+
+        /// A new file at an absolute path in an existing directory. Omit to keep the source
+        /// in memory. Eviction removes the file. Closing the session keeps it.
+        public let path: FilePath?
+
+        public init(reservation: Session.Reservation? = nil, path: FilePath? = nil) {
+            self.reservation = reservation
+            self.path = path
         }
     }
 }
@@ -98,54 +117,34 @@ extension Session.History {
     struct Request: Sendable {
         private let store: Store
         private let source: String
+        private let path: FilePath?
 
         let reservedNumber: Int?
 
-        init?(
-            source: Interpreter.Source,
-            enabled: Bool,
-            reservation: Session.Reservation?,
-            history: Store?,
-        ) throws {
-            guard enabled, case let .interactive(source) = source, let history else {
-                if reservation != nil {
-                    throw Failure("A reservation requires recorded interactive input.")
+        init?(source: Interpreter.Source, entry: Entry?, store: Store?) throws {
+            guard let entry, case let .interactive(source) = source else {
+                return nil
+            }
+            guard let store else {
+                if entry.reservation != nil || entry.path != nil {
+                    throw Failure("A reservation or input file requires session history.")
                 }
                 return nil
             }
 
-            self.store = history
+            self.store = store
             self.source = source
-            self.reservedNumber = try reservation?.claim(in: history)
+            self.path = entry.path
+            self.reservedNumber = try entry.reservation?.claim(in: store)
         }
 
-        func record(
-            redirecting redirects: [Session.Stream: Runtime.Path],
-            number: inout Int?,
-        ) async throws {
-            let destination = try sourceDestination(in: redirects)
+        func record(number: inout Int?) async throws {
+            let destination = try path.map(Runtime.Path.init)
             let next = try number ?? store.reserveNumber()
 
             // Even an interrupted write must report its assigned number.
             number = next
             try await store.save(source, number: next, destination: destination)
-        }
-
-        private func sourceDestination(
-            in redirects: [Session.Stream: Runtime.Path],
-        ) throws -> Runtime.Path? {
-            guard let destination = redirects[.source] else {
-                return nil
-            }
-
-            let sourcePath = destination.file.lexicallyNormalized()
-            let hasConflictingRedirect = redirects.contains { stream, path in
-                stream != .source && path.file.lexicallyNormalized() == sourcePath
-            }
-            guard !hasConflictingRedirect else {
-                throw Failure("A source history file must be separate from standard streams.")
-            }
-            return destination
         }
     }
 }

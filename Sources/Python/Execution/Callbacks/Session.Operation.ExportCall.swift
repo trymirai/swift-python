@@ -28,7 +28,7 @@ extension Session.Operation {
             self.executor = executor
 
             self.pipe = try Pipe()
-            self.state = .init(State(streams: context.streams))
+            self.state = .init(State())
         }
 
         func run(on owner: SerialOperations) async {
@@ -109,11 +109,8 @@ extension Session.Operation {
                 context.invocation?.finish()
             }
 
-            // Keep the stream descriptors alive until both waiters have been signalled.
-            withExtendedLifetime(completion.streams) {
-                pipe.signal()
-                completion.waiter?.resume()
-            }
+            pipe.signal()
+            completion.waiter?.resume()
 
             for method in completion.methods {
                 method.cancel()
@@ -178,8 +175,6 @@ extension Session.Operation.ExportCall {
         var phase: Phase = .queued
         var completion: CheckedContinuation<Void, Never>?
 
-        var streams: Session.Stream.Descriptors?
-
         var imports: ImportQueue = .init()
 
         mutating func begin() -> Bool {
@@ -210,7 +205,6 @@ extension Session.Operation.ExportCall {
             previous: Phase,
             methods: [any ImportedCallRequest],
             waiter: CheckedContinuation<Void, Never>?,
-            streams: Session.Stream.Descriptors?,
         )? {
             guard phase.isPending else {
                 return nil
@@ -220,7 +214,6 @@ extension Session.Operation.ExportCall {
                 exchange(&phase, with: .ready(outcome)),
                 imports.drain(),
                 exchange(&completion, with: nil),
-                exchange(&streams, with: nil),
             )
         }
     }

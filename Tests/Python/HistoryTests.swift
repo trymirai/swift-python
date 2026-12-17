@@ -102,27 +102,29 @@ func historyInputRetentionOwnsAndReadsItsFiles() async throws {
         let unrelated = root.appending("keep.txt")
         try await "keep".write(toFileAt: unrelated)
 
-        let first = root.appending("first.py")
-        let second = root.appending("second.py")
+        let first = root.appending("1.py")
+        let second = root.appending("2.py")
         let stdout = root.appending("stdout.txt")
         let stderr = root.appending("stderr.txt")
 
-        func redirects(source: FilePath) -> [Python::Session.Stream: FilePath] {
-            [.source: source, .stdout: stdout, .stderr: stderr]
-        }
-
+        let output = try openTestOutput(at: stdout)
+        defer { try? output.close() }
+        let errors = try openTestOutput(at: stderr)
+        defer { try? errors.close() }
+        let io = Python::Session.StandardIO(stdout: output, stderr: errors)
         let session = try await Python::Runtime().session(history: .latestOnly)
         try await withSession(session) { session in
-            _ = try await session.evaluate(
-                "first = 1\nfirst",
-                redirecting: redirects(source: first),
-            )
+            _ = try await session.evaluate("first = 1\nfirst", history: .init(path: first), io: io)
             let secondSource = "second = 2\nsecond"
+            let reservation = try session.reserve()
             let execution = try await session.evaluate(
                 secondSource,
-                redirecting: redirects(source: second),
+                history: .init(reservation: reservation, path: second),
+                io: io,
+                committing: { try $0.seal() },
             )
 
+            #expect(execution.number == reservation.number)
             #expect(execution.output.stdout.isEmpty)
             try await expectFileType(nil, at: first)
             #expect(try await readText(at: second) == secondSource)
@@ -159,7 +161,7 @@ private func checkStoredSource(at path: FilePath, in session: Python::Session) a
 }
 
 @Test
-func historyUsesMemoryWithoutSourceRedirection() async throws {
+func historyUsesMemoryWithoutAHistoryFile() async throws {
     try await withTemporaryDirectory { root in
         let runtime = try await Python::Runtime()
         let session = try await runtime.session(
@@ -180,40 +182,33 @@ func historyUsesMemoryWithoutSourceRedirection() async throws {
 }
 
 @Test
-func historySourceRedirectRequiresANewFileAndAnExistingParent() async throws {
+func historyRequiresANewFileAndAnExistingParent() async throws {
     try await withTemporaryDirectory { root in
         let existing = root.appending("existing.py")
         let missing = root.appending("missing/input.py")
         let shared = root.appending("shared.py")
-        let unrecorded = root.appending("unrecorded.py")
         try await "keep".write(toFileAt: existing)
-
-        let session = try await Python::Runtime().session(history: .init())
+        let output = try openTestOutput(at: shared)
+        defer { try? output.close() }
+        let session = try await Python::Runtime().session(
+            history: .init(),
+            io: .init(stdout: output),
+        )
         defer { await session.close() }
 
-        let invalid: [[Python::Session.Stream: FilePath]] = [
-            [.source: existing],
-            [.source: missing],
-            [.source: shared, .stdout: shared],
-        ]
-        for redirects in invalid {
+        for path in [existing, missing, FilePath("relative.py"), shared] {
             await #expect(throws: (any Error).self) {
-                try await session.evaluate("unexpected = True", redirecting: redirects)
+                try await session.evaluate("unexpected = True", history: .init(path: path))
             }
         }
-
-        try await session.evaluateUnrecorded(
-            """
-            assert 'unexpected' not in globals()
-            assert not In and not Out
-            """,
-            redirecting: [.source: unrecorded],
-        )
+        #expect(try await readText(at: shared).isEmpty)
+        try await session.evaluateUnrecorded("""
+        assert 'unexpected' not in globals()
+        assert not In and not Out
+        """)
 
         #expect(try await readText(at: existing) == "keep")
-        for path in [missing.removingLastComponent(), shared, unrecorded] {
-            try await expectFileType(nil, at: path)
-        }
+        try await expectFileType(nil, at: missing.removingLastComponent())
     }
 }
 
@@ -309,7 +304,10 @@ func historyRecordsInterruptedAttempts() async throws {
     #expect(reservation.number == 2)
 
     let result = try await runUntilInterrupted(whenReady: pause.entered) {
-        try await session.evaluate("Out.clear()\nawait wait()", reservation: reservation)
+        try await session.evaluate(
+            "Out.clear()\nawait wait()",
+            history: .init(reservation: reservation),
+        )
     }
     #expect(result.number == 2)
     #expect(result.end == .stopped)
@@ -356,17 +354,9 @@ func historyValidatesLimitsAndIsOffByDefault() async throws {
         await expectInvalidLimit(.init(outputs: .last(count)))
     }
 
-    try await withTemporaryDirectory { root in
-        let source = root.appending("unused.py")
-        let session = try await runtime.session()
-        defer { await session.close() }
-
-        try await session.evaluateUnrecorded(
-            "assert 'In' not in globals() and 'Out' not in globals()",
-            redirecting: [.source: source],
-        )
-        try await expectFileType(nil, at: source)
-    }
+    let session = try await runtime.session()
+    defer { await session.close() }
+    try await session.evaluateUnrecorded("assert 'In' not in globals() and 'Out' not in globals()")
 }
 
 @Test
@@ -382,7 +372,7 @@ func historyNumbersAnAttemptWhoseInitializationFails() async throws {
 
         let error = try await session.requireFailure(
             evaluating: "'not reached'",
-            redirecting: [.source: source],
+            history: .init(path: source),
         )
         #expect(error.number == 1)
         #expect(try await readText(at: source) == "'not reached'")
@@ -436,11 +426,14 @@ func historyReservationsPreserveNumbersAcrossGapsAndReset() async throws {
     let pending = try session.reserve()
     #expect([first.number, unused.number, pending.number] == [1, 2, 3])
 
-    let result = try await session.evaluate("{'first': True}", reservation: first)
+    let result = try await session.evaluate("{'first': True}", history: .init(reservation: first))
     #expect(result.number == first.number)
     try await session.reset()
 
-    let resumed = try await session.evaluate("{'resumed': True}", reservation: pending)
+    let resumed = try await session.evaluate(
+        "{'resumed': True}",
+        history: .init(reservation: pending),
+    )
     #expect(resumed.number == pending.number)
     try await session.evaluateUnrecorded("""
     assert list(In) == [1, 3]
@@ -459,8 +452,8 @@ func historyEvictsByExecutionOrderWhenReservationsRunOutOfOrder() async throws {
     let first = try session.reserve()
     let second = try session.reserve()
 
-    _ = try await session.evaluate("202", reservation: second)
-    _ = try await session.evaluate("101", reservation: first)
+    _ = try await session.evaluate("202", history: .init(reservation: second))
+    _ = try await session.evaluate("101", history: .init(reservation: first))
 
     try await session.evaluateUnrecorded("""
     assert list(In) == list(Out) == [1]
@@ -485,10 +478,10 @@ func historyReservationsAreSingleUseAndSessionBound() async throws {
 
     let reservation = try first.reserve()
     await #expect(throws: (any Error).self) {
-        try await second.evaluate("'foreign'", reservation: reservation)
+        try await second.evaluate("'foreign'", history: .init(reservation: reservation))
     }
     await #expect(throws: (any Error).self) {
-        try await first.evaluate("'unrecorded'", recordingHistory: false, reservation: reservation)
+        try await disabled.evaluate("'disabled'", history: .init(reservation: reservation))
     }
 
     await checkConcurrentClaims(of: reservation, in: first)
@@ -505,7 +498,7 @@ private func checkConcurrentClaims(
     in session: Python::Session,
 ) async {
     let tasks = (0 ..< 2).map { _ in
-        Task { try await session.evaluate("'once'", reservation: reservation) }
+        Task { try await session.evaluate("'once'", history: .init(reservation: reservation)) }
     }
 
     var successes = 0
@@ -535,20 +528,22 @@ func historyReservationsRemainSpentAfterPreparationAndExecutionFailures() async 
         await #expect(throws: (any Error).self) {
             try await session.evaluate(
                 "'not reached'",
-                reservation: preparation,
-                redirecting: [.source: root.appending("missing/input.py")],
+                history: .init(reservation: preparation, path: root.appending("missing/input.py")),
             )
         }
 
         let execution = try session.reserve()
         let error = try await session.requireFailure(
             evaluating: "raise ValueError('failed')",
-            reservation: execution,
+            history: .init(reservation: execution),
         )
         #expect(error.number == 2)
 
         let publication = try session.reserve()
-        await session.expectRejectedPublication("'unpublished'", reservation: publication)
+        await session.expectRejectedPublication(
+            "'unpublished'",
+            history: .init(reservation: publication),
+        )
 
         for reservation in [preparation, execution, publication] {
             await session.expectSpent(reservation)
@@ -579,7 +574,7 @@ func historyReservationDoesNotWaitForExecutionAndSurvivesQueuedCancellation() as
     #expect(reservation.number == 2)
 
     await expectQueuedCancellation {
-        try await session.evaluate("'cancelled'", reservation: reservation)
+        try await session.evaluate("'cancelled'", history: .init(reservation: reservation))
     }
 
     pause.resume()
@@ -591,7 +586,7 @@ func historyReservationDoesNotWaitForExecutionAndSurvivesQueuedCancellation() as
     #expect(resumed.number == 3)
     let result = try await session.evaluate(
         "assert list(In) == [1, 3]\n3",
-        reservation: resumed,
+        history: .init(reservation: resumed),
     )
     #expect(result.number == 3)
     try await session.evaluateUnrecorded("assert Out[3] == 3 and 2 not in Out")
@@ -624,13 +619,13 @@ private extension Python::Session {
 
     nonisolated func expectRejectedPublication(
         _ source: String,
-        reservation: Reservation? = nil,
+        history: History.Entry? = .init(),
         sourceLocation: SourceLocation = #_sourceLocation,
     ) async {
         await #expect(throws: HistoryPublicationError.self, sourceLocation: sourceLocation) {
             try await evaluate(
                 source,
-                reservation: reservation,
+                history: history,
                 committing: { _ in throw HistoryPublicationError.rejected },
             )
         }
@@ -641,7 +636,7 @@ private extension Python::Session {
         sourceLocation: SourceLocation = #_sourceLocation,
     ) async {
         await #expect(throws: (any Error).self, sourceLocation: sourceLocation) {
-            try await evaluate("'retry'", reservation: reservation)
+            try await evaluate("'retry'", history: .init(reservation: reservation))
         }
     }
 }
@@ -649,10 +644,9 @@ private extension Python::Session {
 extension Python::Session {
     nonisolated func evaluateUnrecorded(
         _ source: String,
-        redirecting redirects: [Stream: FilePath] = [:],
         sourceLocation: SourceLocation = #_sourceLocation,
     ) async throws {
-        let execution = try await evaluate(source, recordingHistory: false, redirecting: redirects)
+        let execution = try await evaluate(source, history: nil)
         #expect(execution.number == nil, sourceLocation: sourceLocation)
     }
 }

@@ -3,6 +3,7 @@
 //
 
 import Python
+import SystemPackage
 import Testing
 
 @Test(.timeLimit(.minutes(1)))
@@ -51,7 +52,11 @@ func hostStreamsAndPythonCanAppendToTheSameFile() async throws {
         let session = try await runtime.session(.source("print('startup')"))
         defer { await session.close() }
 
-        try await session.initialize(redirecting: [.stdout: log])
+        let reader = try FileDescriptor.open(input, .readOnly)
+        defer { try? reader.close() }
+        let writer = try openTestOutput(at: log)
+        defer { try? writer.close() }
+        try await session.initialize(io: .init(stdout: writer))
         try await session.set(log.string, forKey: "log")
         let execution = try await session.evaluate(
             #"""
@@ -65,7 +70,7 @@ func hostStreamsAndPythonCanAppendToTheSameFile() async throws {
             with open(log, "a") as file:
                 _ = file.write("file\n")
             """#,
-            redirecting: [.stdin: input, .stdout: log, .stderr: log],
+            io: .init(stdin: reader, stdout: writer, stderr: writer),
         )
 
         #expect(execution.end == .finished)

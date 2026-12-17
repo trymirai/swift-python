@@ -21,7 +21,8 @@ public extension Runtime {
     /// Failed startup closes the session because Python may already hold user state.
     ///
     /// Call `Session.initialize` to run startup explicitly. Reuse `environmentDirectory`
-    /// across sessions to keep local packages.
+    /// across sessions to keep local packages. Pass `io` to connect Python's standard
+    /// streams to host descriptors. Omit it for the default capture behavior.
     ///
     /// A project supplies dependencies through `requirements.txt` or `pyproject.toml` at its root.
     /// Local installations take precedence over session packages, followed by the
@@ -41,6 +42,7 @@ public extension Runtime {
         importPaths: [String] = [],
         modules: [any ModuleHost.Type] = [],
         history: Session.History? = nil,
+        io: Session.StandardIO? = nil,
     ) async throws -> Session {
         try await session(
             startup,
@@ -51,6 +53,7 @@ public extension Runtime {
             importPaths: importPaths,
             moduleDefinitions: ModuleDefinition.Catalog.resolve(modules),
             history: history,
+            io: io,
         )
     }
 
@@ -58,7 +61,8 @@ public extension Runtime {
     /// Project source files remain live. Call `session.packages.resolve()` to reread requirements.
     ///
     /// A missing `module` selects the first project package. The same process-wide limit
-    /// applies to `.main` sessions created from prepared resources.
+    /// applies to `.main` sessions created from prepared resources. As with source sessions,
+    /// `io` sets the standard streams for the lifetime of the session.
     func session(
         _ resources: ProjectResources,
         module: String? = nil,
@@ -68,6 +72,7 @@ public extension Runtime {
         importPaths: [String] = [],
         modules: [any ModuleHost.Type] = [],
         history: Session.History? = nil,
+        io: Session.StandardIO? = nil,
     ) async throws -> Session {
         try await session(
             .project(directory: resources.project.string, module: module),
@@ -78,6 +83,7 @@ public extension Runtime {
             importPaths: importPaths,
             moduleDefinitions: ModuleDefinition.Catalog.resolve(modules),
             history: history,
+            io: io,
             prepared: resources,
         )
     }
@@ -96,6 +102,7 @@ extension Runtime {
         importPaths: [String] = [],
         moduleDefinitions: [ModuleDefinition],
         history: Session.History? = nil,
+        io: Session.StandardIO? = nil,
         requirements: [String] = [],
         prepared: ProjectResources? = nil,
     ) async throws -> Session {
@@ -104,6 +111,7 @@ extension Runtime {
         let packages = try packages.map { try $0.resolved() }
         let importPaths = try importPaths.map(Path.init)
         let history = try history.map(Session.History.Store.init)
+        let io = try io.map(Session.StandardIO.Descriptors.init)
 
         let environment = Environment(
             directory: environmentDirectory,
@@ -122,6 +130,7 @@ extension Runtime {
             modules: moduleDefinitions,
             startup: startup,
             history: history,
+            io: io,
             environment: environment,
         )
     }

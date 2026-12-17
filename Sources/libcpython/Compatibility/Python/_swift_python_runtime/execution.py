@@ -127,11 +127,13 @@ def configure(
     package_paths: list[str],
     output_limit: int | None,
     read_inputs,
+    io: dict[str, int] | None,
+    interruption_descriptor,
 ) -> None:
     global evaluate, initialize, run_script, current_namespace
 
     update_imports(paths, [])
-    install_streams()
+    install_streams(io, interruption_descriptor)
     configure_loop()
     _configure_site(package_paths)
 
@@ -159,7 +161,7 @@ class _Execution:
     def current_namespace(self) -> dict:
         return self.namespace
 
-    def initialize(self, request: dict, unused, control, streams: dict[str, int]) -> _Reply:
+    def initialize(self, request: dict, unused, control, io: dict[str, int] | None) -> _Reply:
         def run_source(source: str, filename: str, module_namespace: dict) -> None:
             self._bind_namespace(module_namespace)
 
@@ -172,7 +174,7 @@ class _Execution:
             )
             self.run_code(code, source, filename, control)
 
-        with capture(control, streams) as (stdout, stderr):
+        with capture(control, io) as (stdout, stderr):
             failure = None
             try:
                 if "source" in request:
@@ -198,13 +200,13 @@ class _Execution:
         request: dict,
         filename: str | None,
         control,
-        streams: dict[str, int],
+        io: dict[str, int] | None,
     ) -> _Reply:
         return self.execute(
             request["source"],
             filename,
             control,
-            streams,
+            io,
             number=request["number"],
         )
 
@@ -213,13 +215,13 @@ class _Execution:
         request: dict,
         filename: str | None,
         control,
-        streams: dict[str, int],
+        io: dict[str, int] | None,
     ) -> _Reply:
         return self.execute(
             request["source"],
             filename,
             control,
-            streams,
+            io,
             arguments=request["arguments"],
         )
 
@@ -238,7 +240,7 @@ class _Execution:
         source: str,
         filename: str | None,
         control,
-        streams: dict[str, int],
+        io: dict[str, int] | None,
         arguments: list[str] | None = None,
         number: int | None = None,
     ) -> _Reply:
@@ -259,7 +261,7 @@ class _Execution:
             # A block can replace or delete its hook. Leave that choice in place.
             return recording and getattr(sys, "displayhook", None) is display_hook
 
-        with capture(control, streams) as (stdout, stderr):
+        with capture(control, io) as (stdout, stderr):
             previous_argv = sys.argv
             failure = None
 

@@ -2,74 +2,78 @@
 //  Created by Anton Spivak
 //
 
-internal import SystemPackage
+public import SystemPackage
 
-// MARK: - Session.Stream
+#if canImport(Darwin)
+internal import Darwin
+#elseif canImport(Glibc)
+internal import Glibc
+#elseif canImport(Musl)
+internal import Musl
+#endif
+
+// MARK: - Session.StandardIO
 
 public extension Session {
-    /// A source or standard stream file target for one execution.
-    enum Stream: String, Hashable, Sendable {
-        /// Saves recorded input to a new file instead of memory. The parent directory must exist.
-        /// Eviction removes the file. Closing the session leaves retained files in place.
-        case source
+    /// Host descriptors for Python's standard streams for a session or one operation.
+    ///
+    /// Keep descriptors open until the accepting call returns. SwiftPython closes
+    /// only its duplicates, which share file offsets with the originals. Use a single
+    /// reader for stdin and drain output pipes while Python runs.
+    /// A missing input reads EOF and missing outputs discard writes. Omitting the
+    /// entire configuration preserves the default capture behavior.
+    struct StandardIO: Sendable {
+        public let stdin: FileDescriptor?
+        public let stdout: FileDescriptor?
+        public let stderr: FileDescriptor?
 
-        case stdin
-        case stdout
-        case stderr
+        public init(
+            stdin: FileDescriptor? = nil,
+            stdout: FileDescriptor? = nil,
+            stderr: FileDescriptor? = nil,
+        ) {
+            self.stdin = stdin
+            self.stdout = stdout
+            self.stderr = stderr
+        }
     }
 }
 
-// MARK: - Session.Stream.Descriptors
+// MARK: - Session.StandardIO.Descriptors
 
-extension Session.Stream {
-    // Active callbacks retain their streams until every Python access has finished.
+extension Session.StandardIO {
     final class Descriptors: Sendable {
-        private let files: [String: FileDescriptor]
+        let numbers: [String: Int32]
 
-        var numbers: [String: Int32] {
-            files.mapValues(\.rawValue)
-        }
-
-        init(_ paths: [Session.Stream: Runtime.Path]) throws {
-            var files = [String: FileDescriptor]()
+        init(_ io: Session.StandardIO) throws {
+            var numbers = [String: Int32]()
             do {
-                for stream in [Session.Stream.stdout, .stderr, .stdin] {
-                    guard let path = paths[stream]?.file else {
-                        continue
-                    }
-
-                    files[stream.rawValue] = try Self.open(stream, at: path)
-                }
+                numbers["stdin"] = try io.stdin.map(Self.duplicate)
+                numbers["stdout"] = try io.stdout.map(Self.duplicate)
+                numbers["stderr"] = try io.stderr.map(Self.duplicate)
             } catch {
-                Self.close(files)
+                Self.close(numbers)
                 throw error
             }
-
-            self.files = files
+            self.numbers = numbers
         }
 
         deinit {
-            Self.close(files)
+            Self.close(numbers)
         }
 
-        private static func open(
-            _ stream: Session.Stream,
-            at path: FilePath,
-        ) throws -> FileDescriptor {
-            if stream == .stdin {
-                return try .open(path, .readOnly, options: .closeOnExec)
+        private static func duplicate(_ source: FileDescriptor) throws -> Int32 {
+            // Keep the copies out of subprocesses and the process's standard slots.
+            let descriptor = fcntl(source.rawValue, F_DUPFD_CLOEXEC, 3)
+            guard descriptor >= 0 else {
+                throw Errno(rawValue: errno)
             }
-            return try .open(
-                path,
-                .writeOnly,
-                options: [.append, .create, .closeOnExec],
-                permissions: .init(rawValue: 0o666),
-            )
+            return descriptor
         }
 
-        private static func close(_ files: [String: FileDescriptor]) {
-            for descriptor in files.values {
-                try? descriptor.close()
+        private static func close(_ numbers: [String: Int32]) {
+            for number in numbers.values {
+                try? FileDescriptor(rawValue: number).close()
             }
         }
     }

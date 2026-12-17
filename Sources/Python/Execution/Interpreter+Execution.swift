@@ -8,14 +8,14 @@ extension Interpreter {
     borrowing func initialize(
         _ startup: Session.Startup,
         importPaths: [Runtime.Path],
-        redirecting redirects: [Session.Stream: Runtime.Path],
+        io: Session.StandardIO.Descriptors?,
         execution: Session.Operation,
     ) throws -> Output {
         let output = try execute(
             "initialize",
             source: StartupRequest(startup: startup, importPaths: importPaths),
             filename: nil,
-            redirecting: redirects,
+            io: io,
             execution: execution,
         )
 
@@ -36,7 +36,7 @@ extension Interpreter {
             request.source.function,
             source: request,
             filename: request.filename,
-            redirecting: request.redirects,
+            io: request.io,
             streamsOutput: execution.hasOutputHandler,
             execution: execution,
         )
@@ -53,7 +53,7 @@ extension Interpreter {
         _ function: String,
         source: Request,
         filename: String?,
-        redirecting redirects: [Session.Stream: Runtime.Path],
+        io: Session.StandardIO.Descriptors?,
         streamsOutput: Bool = false,
         execution: Session.Operation,
     ) throws -> Output {
@@ -68,34 +68,12 @@ extension Interpreter {
                 in: attachment,
             )
 
-            return try Self.withRedirectedStreams(redirects, in: attachment) { streams in
-                let result = unsafe try function.callInterruptibly(
-                    [source.pointer, filename.pointer, control.pointer, streams.pointer],
-                )
-
-                return try result.decode(as: Reply.self).outputOrThrow()
-            }
+            let streams = try Object(encoding: io?.numbers, in: attachment)
+            let result = unsafe try function.callInterruptibly(
+                [source.pointer, filename.pointer, control.pointer, streams.pointer],
+            )
+            return try result.decode(as: Reply.self).outputOrThrow()
         }
-    }
-
-    private static func withRedirectedStreams<Result>(
-        _ redirects: [Session.Stream: Runtime.Path],
-        in attachment: borrowing Interpreter.Attachment,
-        _ body: (borrowing Object) throws -> Result,
-    ) throws -> Result {
-        guard !redirects.isEmpty else {
-            return try body(Object(encoding: [String: Int32](), in: attachment))
-        }
-
-        guard let scope = Interpreter.Scope.current else {
-            throw Failure.closed
-        }
-        let descriptors = try Session.Stream.Descriptors(redirects)
-        let streams = try Object(encoding: descriptors.numbers, in: attachment)
-
-        let previousStreams = exchange(&scope.streams, with: descriptors)
-        defer { scope.streams = previousStreams }
-        return try body(streams)
     }
 }
 
@@ -148,7 +126,7 @@ extension Interpreter {
 
         // Python receives the filename and stream descriptors as separate arguments.
         let filename: String?
-        let redirects: [Session.Stream: Runtime.Path]
+        let io: Session.StandardIO.Descriptors?
 
         func encode(to encoder: inout Encoder) throws {
             switch source {
